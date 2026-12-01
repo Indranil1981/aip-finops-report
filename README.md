@@ -1,82 +1,87 @@
-# AI Platform chargeback report (Excel by email)
+# AI Platform chargeback report (Excel by email): POC package
 
-The AI Platform chargeback report as an Excel workbook, emailed on a schedule or on demand, to configurable
-recipients. Built for minimum code: schedules, recipients and email are configuration in an Azure Logic App; the
-only code is a small Function App that builds the workbook with the chargeback engine.
+An Excel chargeback report for the AI Platform, emailed on a schedule or on demand. It shows each use case's cost:
+its direct cost, its model cost through the Foundry project tag, and its share of shared services, split by measured
+usage where Azure gives a signal and by an agreed rule otherwise. Every figure reconciles to the Azure bill.
 
-- **Workbook sheets:** Summary (key figures, the chargeback statement, a reconciliation check and a chart), By service,
-  By agent, By environment, By cost centre, Shared platform, Tag compliance, Notes.
-- **Figures:** the same engine as the dashboard: shared platform costs split by the rule in `api/rules.json`; Foundry
-  usage charged to its use case through the project tag; the statement reconciles to the export total.
+**Who does what:** Infra creates, configures and owns every Azure resource. Accenture provides this package (the code,
+the templates, the setup scripts and the test checklist), generates test usage and checks the results.
 
-Architecture: [docs/architecture.md](docs/architecture.md) · One-week test plan: [docs/test-plan.md](docs/test-plan.md)
-· Production email: [docs/production-email.md](docs/production-email.md)
+**Infra starts here: [docs/infra-handover.md](docs/infra-handover.md)**: what to create, why, the names, the settings
+and the permissions, in plain words.
 
-## Working in the client's VS Code
+## What's in this package
 
-1. Create the repository in the client's Azure DevOps project and add these files (the transfer route the client allows).
-2. Open the folder in VS Code and accept the recommended extensions (`.vscode/extensions.json`): Python, Azure
-   Functions, Azure Resources, PowerShell, and GitHub Copilot.
-3. Create a Python 3.11 environment and install the packages:
-   `python -m venv .venv`, activate it, then `pip install -r api/requirements.txt openpyxl`.
-   If the client's network blocks the public package index, point pip at the client's package feed.
-4. Run the tests from VS Code's **Testing** panel (already configured in `.vscode/settings.json`), or with
-   `python -m unittest discover -s tests -v`.
-5. **GitHub Copilot reads `.github/copilot-instructions.md` automatically**: the project's rules (tags, chargeback
-   rules only in `rules.json`, no secrets, no `terraform apply`) apply to every suggestion and change it makes.
-6. Keep client-specific values (subscription IDs, tenant ID, recipients) in files that `.gitignore` excludes, and
-   work through pull requests.
+| Folder | What it is |
+|---|---|
+| `api/` | The report program: an Azure Function (Python 3.11) that reads the daily cost files and builds the Excel |
+| `api/rules.json` | Chargeback rules: Foundry project to use case, agents, usage mapping, the shared-cost rule |
+| `logicapp/` | The scheduler and email template (Logic App), with example settings files for a monthly and a weekly report |
+| `scripts/` | Optional setup scripts Infra can use: `setup-function.ps1`, `setup-logicapp.ps1`, `check-tags.ps1` (read-only) |
+| `docs/` | Infra handover, test plan and acceptance checks, architecture, production email |
+| `tools/` | `make_package.py` builds the ready-to-publish code package; `make_sample_export.py` makes test data |
+| `tests/` | Automated tests (59) |
 
-## 1. Run locally (no Azure needed)
+## Run it locally (no Azure needed)
 
 ```powershell
-python -m pip install xlsxwriter openpyxl        # openpyxl is only needed for the tests
-python -m unittest discover -s tests -v           # 43 tests
+python -m pip install xlsxwriter openpyxl          # openpyxl is only needed for the tests
+python -m unittest discover -s tests -v             # 59 tests
 python tools/make_sample_export.py --out sample-export --month 2026-11
 cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
 
-Open `aip-chargeback-2026-11.xlsx`. The sample data is synthetic.
+Open `aip-chargeback-2026-11.xlsx`. The sample data is made up.
 
-## 2. Deploy for the test week (DEV)
-
-Prerequisites: Azure CLI (`az login`), the three DEV resource groups tagged (Step 1 of the POC brief), Contributor on
-`RG-AZEU-AIP-FINOPS-DEV`, and the right to create role assignments on the export storage account (or ask Infra to run
-step 6 of the script). Everything goes into the **DT AI Platform** (DEV) subscription; both scripts default to it.
+To see shared costs split between two use cases by measured usage (sample usage and rules in `tools/samples/`):
 
 ```powershell
-# 1. Report resources, all tagged: export storage + container, runtime storage, Application Insights (on the shared
-#    workspace), Function App (Flex Consumption, Python 3.11) and its plan
-./scripts/deploy-function.ps1 -NameSuffix <2-6 lowercase letters or digits> `
-  -LogAnalyticsWorkspaceId "/subscriptions/<id>/resourceGroups/RG-AZEU-AIP-SHD-DEV/providers/Microsoft.OperationalInsights/workspaces/<workspace>"
-
-# 2. Create the Cost Management export to the storage account and container the script prints, then set its directory:
-az functionapp config appsettings set -g RG-AZEU-AIP-FINOPS-DEV -n func-azeu-aip-finops-report-dev-<suffix> --settings EXPORTS_PREFIX=<directory>
-
-# 3. One Logic App per report
-Copy-Item logicapp/parameters.monthly-dev.example.json logicapp/parameters.monthly-dev.json   # edit recipients etc.
-./scripts/deploy-logicapp.ps1 -FunctionAppName func-azeu-aip-finops-report-dev-<suffix> -ParametersFile logicapp/parameters.monthly-dev.json
-
-# 4. Check every tag in the three DEV groups (read-only; exit code 1 lists problems)
-./scripts/check-tags.ps1
+python tools/make_sample_export.py --out sample2 --month 2026-11 --second-use-case
+cd api; python -m report --exports ../sample2 --period 2026-11 --rules ../tools/samples/rules-demo.json `
+  --usage ../tools/samples/usage-demo.json --out ../measured-2026-11.xlsx; cd ..
 ```
 
-With sendMode `outlook`, authorise the connection once: Azure portal > API connections >
-`<workflow name>-office365` > Edit API connection > Authorize > Save.
+## Build the code package for Infra
 
-## 3. Change things without code
+```powershell
+python tools/make_package.py          # writes dist/func-azeu-aip-finops-dev-package.zip
+```
 
-| To change | Edit, then redeploy step 2 (or change it in the portal) |
+Infra publishes that zip to the Function App (the handover document gives the command); `setup-function.ps1` also
+does it in one step.
+
+## Change things without code
+
+| To change | Where (update the Logic App afterwards, or change it in the portal) |
 |---|---|
 | Who receives it | `recipients` (addresses outside `allowedDomain` are dropped) |
-| When it runs | `recurrence`, for example `{"frequency": "Week", "interval": 1, "schedule": {"weekDays": ["Monday"], "hours": [8], "minutes": [0]}, "timeZone": "GMT Standard Time"}` |
+| When it runs | `recurrence`, for example weekly on Monday at 08:00 |
 | Which month | `period`: `previous-month`, `month-to-date` or `YYYY-MM` |
-| A new report | A new parameter file with a different `workflowName` (see the weekly month-to-date example) |
-| Send from a shared mailbox | `sendMode` = `graph`, `senderMailbox` (see docs/production-email.md) |
+| A new report | A new settings file with a different `workflowName` (see the weekly example) |
+| Send from a shared mailbox | `sendMode` = `graph` and `senderMailbox` (see docs/production-email.md) |
 | Run now | Azure portal > the Logic App > Overview > Run |
 | Chargeback rules | `api/rules.json`, through a pull request |
 
-## 4. Test the Function directly
+## Measured usage for shared resources
 
-In a browser: `https://<function host>/api/report?period=previous-month&format=xlsx&code=<function key>` downloads the
-workbook. Without `format=xlsx` it returns the JSON the Logic App uses.
+| Shared service | Signal | App setting |
+|---|---|---|
+| Cosmos DB | Request units per container (Azure Monitor metrics) | `USAGE_COSMOS_ACCOUNT_IDS` |
+| AI Search | Queries per index (operation logs in the workspace) | `USAGE_SEARCH_SERVICES` |
+| Log Analytics | Billable data per source resource | `USAGE_LAW_RESOURCE_NAME` |
+
+Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`. TRC's and
+CAE's containers (`trc-`, `cae-`) belong to ACC, with each agent shown. If collection fails, the report still runs,
+with the agreed rule and a warning.
+
+## Test the Function directly
+
+`https://<function host>/api/report?period=previous-month&format=xlsx&code=<function key>` downloads the workbook.
+Without `format=xlsx` it returns the JSON the Logic App uses.
+
+## Working in the client's VS Code
+
+Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Create a Python 3.11 environment,
+`pip install -r api/requirements.txt openpyxl` (use the client's package feed if the public index is blocked), and run
+the tests from the Testing panel. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
+(subscription IDs, recipients) in files that `.gitignore` excludes, and work through pull requests.

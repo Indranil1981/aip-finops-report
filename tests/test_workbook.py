@@ -33,7 +33,8 @@ class Workbook(unittest.TestCase):
 
     def test_sheets(self):
         self.assertEqual(self.wb_values.sheetnames, ["Summary", "By service", "By agent", "By environment",
-                                                     "By cost centre", "Shared platform", "Tag compliance", "Notes"])
+                                                     "By cost centre", "Shared platform", "Shared chargeback",
+                                                     "Tag compliance", "Notes"])
 
     def test_statement_values_match_the_engine(self):
         s = self.wb_values["Summary"]
@@ -65,10 +66,23 @@ class Workbook(unittest.TestCase):
         self.assertEqual(block["Total model cost on the shared Foundry"], 135)
         self.assertAlmostEqual(block["Share attributed through the project tag"], 120 / 135, places=4)
 
+    def test_shared_chargeback_sheet(self):
+        sc = self.wb_values["Shared chargeback"]
+        header = [sc.cell(4, c).value for c in range(1, 9)]
+        self.assertEqual(header, ["Resource", "Service", "Method", "Signal", "Shared cost", "Charged to acc", "Not allocated",
+                                  "Agent split (measured)"])
+        total_row = next(r for r in range(5, 30) if sc.cell(r, 1).value == "Total")
+        self.assertEqual(sc.cell(total_row, 5).value, 345)      # the whole shared pool
+        self.assertEqual(sc.cell(total_row, 6).value, 345)      # one use case in the sample: charged in full
+        names = [sc.cell(r, 1).value for r in range(5, total_row)]
+        self.assertIn("srch-azeu-aip-shd-aif-dev", names)
+        self.assertIn("cosmos-azeu-aip-shd-aif-dev", names)
+        self.assertEqual({sc.cell(r, 3).value for r in range(5, total_row)}, {"rule"})   # no usage in this sample
+
     def test_tag_compliance_lists_untagged_resource(self):
         c = self.wb_values["Tag compliance"]
         names = [c.cell(r, 1).value for r in range(8, 20)]
-        self.assertIn("stazeuaipscratchsbx", names)
+        self.assertIn("azeuaipshddev", names)
 
     @unittest.skipUnless(RECALC.exists() and shutil.which("soffice"), "LibreOffice recalculation not available")
     def test_libreoffice_recalculation_has_no_errors_and_matches(self):

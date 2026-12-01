@@ -163,5 +163,96 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
         self.assertEqual((f["sharedFoundryModelCost"], f["attributedPercent"]), (0.0, 0.0))
 
 
+class SharedChargebackPerResource(unittest.TestCase):
+    """Each shared resource is charged to use cases with the same weights as the whole shared pool."""
+
+    def shared_resource(self, name, cost, service):
+        tags = dict(FULL, workloadid="platform-shared", costcenter="CC-AIP", service=service,
+                    sharedresource="true", chargebackmodel="shared-consumption")
+        return CostRow("2026-11", cost, "GBP", "sub", f"/r/{name}", name, "type", "svc", "RG-AZEU-AIP-SHD-DEV", "Usage", tags)
+
+    def rows(self):
+        return [row(60, workloadid="acc", costcenter="CC-DnA", service="app-runtime"),
+                row(40, workloadid="uc2", costcenter="CC-DnA", service="app-runtime"),
+                self.shared_resource("srch-shared", 10, "knowledge-retrieval"),
+                self.shared_resource("stshared", 5, "document-store")]
+
+    def test_proportional_split_per_resource(self):
+        sc = build_report(self.rows(), Rules(), "2026-11")["sharedChargeback"]
+        self.assertEqual(sc["useCases"], ["acc", "uc2"])
+        by_name = {r["resource"]: {a["workloadid"]: a["amount"] for a in r["allocations"]} for r in sc["resources"]}
+        self.assertEqual(by_name["srch-shared"], {"acc": 6.0, "uc2": 4.0})
+        self.assertEqual(by_name["stshared"], {"acc": 3.0, "uc2": 2.0})
+        for r in sc["resources"]:
+            self.assertAlmostEqual(sum(a["amount"] for a in r["allocations"]) + r["unallocated"], r["cost"], places=2)
+
+    def test_fixed_split_per_resource(self):
+        rules = Rules(method="fixed", fixed_percentages={"acc": 70.0, "uc2": 30.0})
+        sc = build_report(self.rows(), rules, "2026-11")["sharedChargeback"]
+        srch = next(r for r in sc["resources"] if r["resource"] == "srch-shared")
+        self.assertEqual({a["workloadid"]: a["amount"] for a in srch["allocations"]}, {"acc": 7.0, "uc2": 3.0})
+        self.assertEqual(srch["unallocated"], 0.0)
+
+    def test_per_resource_totals_match_each_use_cases_share(self):
+        rep = build_report(self.rows(), Rules(), "2026-11")
+        totals = {}
+        for r in rep["sharedChargeback"]["resources"]:
+            for a in r["allocations"]:
+                totals[a["workloadid"]] = totals.get(a["workloadid"], 0) + a["amount"]
+        for s in rep["statement"]:
+            self.assertAlmostEqual(totals[s["workloadid"]], s["sharedShare"], places=2)
+
+
+class MeasuredUsage(unittest.TestCase):
+    """Shared resources split by measured usage per use case, with the agreed rule as fallback."""
+
+    def setUp(self):
+        self.rules = Rules(usage_mapping=[("trc-", "acc", "trc"), ("cae-", "acc", "cae"), ("uc2-", "uc2", "")])
+
+    def shared(self, name, cost, service):
+        tags = dict(FULL, workloadid="platform-shared", costcenter="CC-AIP", service=service,
+                    sharedresource="true", chargebackmodel="shared-consumption")
+        return CostRow("2026-11", cost, "GBP", "sub", f"/r/{name}", name, "type", "svc", "RG-AZEU-AIP-SHD-DEV", "Usage", tags)
+
+    def rows(self):
+        return [row(90, workloadid="acc", costcenter="CC-DnA", service="app-runtime"),
+                row(10, workloadid="uc2", costcenter="CC-DnA", service="app-runtime"),
+                self.shared("cosmos-azeu-aip-shd-aif-dev", 100, "data-platform"),
+                self.shared("srch-azeu-aip-shd-aif-dev", 50, "knowledge-retrieval")]
+
+    def test_cosmos_split_by_request_units_with_agents(self):
+        usage = {"COSMOS-AZEU-AIP-SHD-AIF-DEV": {"signal": "Cosmos DB request units per container",
+                                                "units": {"trc-telemetry": 300, "cae-telemetry": 200, "uc2-telemetry": 500}}}
+        rep = build_report(self.rows(), self.rules, "2026-11", usage)
+        cosmos = next(r for r in rep["sharedChargeback"]["resources"] if r["resource"].startswith("cosmos"))
+        self.assertEqual(cosmos["method"], "measured")
+        self.assertEqual({a["workloadid"]: a["amount"] for a in cosmos["allocations"]}, {"acc": 50.0, "uc2": 50.0})
+        self.assertEqual({a["agentid"]: a["amount"] for a in cosmos["agentAllocations"]}, {"trc": 30.0, "cae": 20.0})
+        search = next(r for r in rep["sharedChargeback"]["resources"] if r["resource"].startswith("srch"))
+        self.assertEqual(search["method"], "rule")                                   # no usage: proportional 90/10
+        self.assertEqual({a["workloadid"]: a["amount"] for a in search["allocations"]}, {"acc": 45.0, "uc2": 5.0})
+        s = {x["workloadid"]: x["sharedShare"] for x in rep["statement"]}
+        self.assertEqual(s, {"acc": 95.0, "uc2": 55.0})                               # sums of per-resource charges
+        self.assertEqual((rep["sharedChargeback"]["measuredCost"], rep["sharedChargeback"]["measuredPercent"]), (100.0, 66.67))
+        self.assertTrue(rep["reconciles"])
+
+    def test_unmatched_usage_falls_back_to_the_rule(self):
+        usage = {"cosmos-azeu-aip-shd-aif-dev": {"signal": "s", "units": {"trc-telemetry": 50, "misc": 50}}}
+        rep = build_report(self.rows(), self.rules, "2026-11", usage)
+        cosmos = next(r for r in rep["sharedChargeback"]["resources"] if r["resource"].startswith("cosmos"))
+        # 50 measured to ACC; the unmatched 50 split 90/10 by the rule
+        self.assertEqual({a["workloadid"]: a["amount"] for a in cosmos["allocations"]}, {"acc": 95.0, "uc2": 5.0})
+        self.assertEqual(rep["sharedChargeback"]["measuredCost"], 50.0)
+        self.assertTrue(any("matches no use case" in w for w in rep["warnings"]))
+
+    def test_usage_for_a_use_case_without_direct_cost_still_charges_it(self):
+        usage = {"cosmos-azeu-aip-shd-aif-dev": {"signal": "s", "units": {"uc3-telemetry": 1}}}
+        rules = Rules(usage_mapping=[("uc3-", "uc3", "")])
+        rep = build_report(self.rows(), rules, "2026-11", usage)
+        s = {x["workloadid"]: x for x in rep["statement"]}
+        self.assertEqual((s["uc3"]["direct"], s["uc3"]["sharedShare"]), (0.0, 100.0))
+        self.assertTrue(rep["reconciles"])
+
+
 if __name__ == "__main__":
     unittest.main()

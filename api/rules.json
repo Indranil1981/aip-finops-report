@@ -1,5 +1,5 @@
 {
-  "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). foundryProjects maps each Foundry project (one per use case, on the shared Foundry resource) to its workloadid. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is.",
+  "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). foundryProjects maps each Foundry project (one per use case, on the shared Foundry resource) to its workloadid. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is. usageMapping maps measured usage keys (Cosmos DB containers, AI Search indexes, source resource IDs) to use cases: the first rule whose text the key contains wins, so specific texts come first.",
   "sharedCostMethod": "proportional",
   "fixedPercentages": {},
   "costColumn": "EffectiveCost",
@@ -21,5 +21,35 @@
     "proj-azeu-aip-acc-dev": "acc"
   },
   "foundryAgentTag": "agent.name",
-  "foundryAgents": {}
+  "foundryAgents": {},
+  "usageMapping": [
+    {
+      "contains": "trc-",
+      "workloadid": "acc",
+      "agentid": "trc"
+    },
+    {
+      "contains": "cae-",
+      "workloadid": "acc",
+      "agentid": "cae"
+    },
+    {
+      "contains": "-acc-trc-",
+      "workloadid": "acc",
+      "agentid": "trc"
+    },
+    {
+      "contains": "-acc-cae-",
+      "workloadid": "acc",
+      "agentid": "cae"
+    },
+    {
+      "contains": "acc-",
+      "workloadid": "acc"
+    },
+    {
+      "contains": "-acc-",
+      "workloadid": "acc"
+    }
+  ]
 }

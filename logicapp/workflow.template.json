@@ -5,7 +5,7 @@
     "workflowName": {
       "type": "string",
       "metadata": {
-        "description": "One Logic App per report, for example la-azeu-aip-finops-report-monthly-dev."
+        "description": "One Logic App per report, for example logic-azeu-aip-finops-monthly-dev (Cloud Adoption Framework abbreviation: logic)."
       }
     },
     "location": {
@@ -97,7 +97,7 @@
   },
   "variables": {
     "connectionName": "[concat(parameters('workflowName'), '-office365')]",
-    "actionGroupName": "[concat(parameters('workflowName'), '-ag')]"
+    "actionGroupName": "[replace(parameters('workflowName'), 'logic-', 'ag-')]"
   },
   "resources": [
     {

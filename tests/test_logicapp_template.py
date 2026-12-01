@@ -90,7 +90,7 @@ class Template(unittest.TestCase):
         for f in ("parameters.monthly-dev.example.json", "parameters.weekly-mtd-dev.example.json"):
             p = json.loads((ROOT / "logicapp" / f).read_text())["parameters"]
             self.assertTrue(required <= set(p), (f, required - set(p)))
-            self.assertNotIn("functionKey", p)        # the key is passed at deploy time, never stored in a file
+            self.assertNotIn("functionKey", p)        # the key is passed during set-up, never stored in a file
 
 
 if __name__ == "__main__":

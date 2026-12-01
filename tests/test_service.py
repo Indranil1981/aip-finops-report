@@ -36,6 +36,14 @@ class Service(unittest.TestCase):
         self.assertTrue(r.partial)
         self.assertEqual(r.file_name, "aip-chargeback-2026-11-month-to-date.xlsx")
 
+    def test_failed_usage_collection_falls_back_to_the_rule(self):
+        def broken(settings, period):
+            raise RuntimeError("no access")
+        r = service.generate(LocalStore(self.tmp), Settings(), self.rules, "previous-month", date(2026, 12, 2), usage_collector=broken)
+        self.assertTrue(r.report["reconciles"])
+        self.assertTrue(any("Measured usage not collected" in w for w in r.report["warnings"]))
+        self.assertEqual(r.report["sharedChargeback"]["measuredPercent"], 0.0)
+
     def test_missing_month_raises_no_data(self):
         with self.assertRaises(service.NoData):
             self.gen("2026-08", date(2026, 12, 2))

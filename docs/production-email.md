@@ -12,11 +12,11 @@ account, no secret, and the identity can send only from that mailbox.
    - create a management scope that covers only `finops-reports@infineum.com`;
    - assign the **Application Mail.Send** role to the identity with that scope;
    - confirm with `Test-ServicePrincipalAuthorization`: the permission applies to that mailbox and no other.
-   The identity's object ID is the `workflowPrincipalId` output of the Logic App deployment.
+   The identity's object ID is the `workflowPrincipalId` output when the Logic App is created.
 
 ## Then in the parameter file
 ```json
 "sendMode": { "value": "graph" },
 "senderMailbox": { "value": "finops-reports@infineum.com" }
 ```
-Redeploy with `scripts/deploy-logicapp.ps1`. Nothing else changes.
+Update the Logic App with `scripts/setup-logicapp.ps1`. Nothing else changes.

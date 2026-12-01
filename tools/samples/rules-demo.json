@@ -1,0 +1,60 @@
+{
+  "_comment": "Demo only: api/rules.json plus a mapping for the made-up second use case (uc2) in the sample data. Not for Azure.",
+  "sharedCostMethod": "proportional",
+  "fixedPercentages": {},
+  "costColumn": "EffectiveCost",
+  "mandatoryTags": [
+    "platform",
+    "workloadid",
+    "environment",
+    "owner",
+    "costcenter",
+    "criticality",
+    "dataclassification",
+    "supportgroup",
+    "lifecyclestatus",
+    "service",
+    "sharedresource"
+  ],
+  "foundryProjectTag": "project",
+  "foundryProjects": {
+    "proj-azeu-aip-acc-dev": "acc",
+    "proj-azeu-aip-uc2-dev": "uc2"
+  },
+  "foundryAgentTag": "agent.name",
+  "foundryAgents": {},
+  "usageMapping": [
+    {
+      "contains": "trc-",
+      "workloadid": "acc",
+      "agentid": "trc"
+    },
+    {
+      "contains": "cae-",
+      "workloadid": "acc",
+      "agentid": "cae"
+    },
+    {
+      "contains": "-acc-trc-",
+      "workloadid": "acc",
+      "agentid": "trc"
+    },
+    {
+      "contains": "-acc-cae-",
+      "workloadid": "acc",
+      "agentid": "cae"
+    },
+    {
+      "contains": "acc-",
+      "workloadid": "acc"
+    },
+    {
+      "contains": "-acc-",
+      "workloadid": "acc"
+    },
+    {
+      "contains": "uc2-",
+      "workloadid": "uc2"
+    }
+  ]
+}

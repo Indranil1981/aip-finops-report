@@ -30,16 +30,18 @@ class _Formats:
         self.sub = add(font_color="#5B6B7A")
         self.sub_money = add(font_color="#5B6B7A", num_format=MONEY)
         self.warn = add(font_color="#8A1F1F")
+        self.text_indent = add(indent=1)
 
 
-def _table(ws, f, top: int, headers: list, rows: list, money_cols: set, widths: list, total: bool = True) -> int:
+def _table(ws, f, top: int, headers: list, rows: list, money_cols: set, widths: list, total: bool = True,
+           indent_cols: set = frozenset()) -> int:
     """Writes a table with a header, autofilter and an optional SUM total row. Returns the next free row."""
     for c, (h, w) in enumerate(zip(headers, widths)):
         ws.write(top, c, h, f.header)
         ws.set_column(c, c, w)
     for r, row in enumerate(rows, start=top + 1):
         for c, v in enumerate(row):
-            ws.write(r, c, v, f.money if c in money_cols else f.text)
+            ws.write(r, c, v, f.money if c in money_cols else (f.text_indent if c in indent_cols else f.text))
     last = top + len(rows)
     if rows:
         ws.autofilter(top, 0, last, len(headers) - 1)
@@ -74,14 +76,15 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ("Generated", rep["generatedAt"].replace("T", " ")[:16] + " UTC"),
         ("Currency", cur),
         ("Cost type", "Actual (BilledCost)" if rep["costColumn"] == "BilledCost" else "Amortised (EffectiveCost)"),
-        ("Shared cost split", "Fixed percentages" if rep["sharedCostMethod"] == "fixed" else "Proportional to direct cost"),
+        ("Shared cost split", "Measured usage where available; otherwise "
+         + ("fixed percentages" if rep["sharedCostMethod"] == "fixed" else "in proportion to direct cost")),
     ]
     for i, (k, v) in enumerate(meta, start=3):
         ws.write(i, 0, k, f.label)
         ws.write(i, 1, v, f.text)
 
     # statement
-    top = 14
+    top = 15
     headers = ["Use case", "Cost centre", "Direct", "of which Foundry project", "Share of shared cost", "Share %",
                "Total charged"]
     for c, h in enumerate(headers):
@@ -142,6 +145,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ws.write_number(10, 1, 0, f.money)
     ws.write(11, 0, "Shared pool (shared-consumption)", f.text)
     ws.write_number(11, 1, t["sharedPool"], f.money)
+    ws.write(13, 0, "Shared cost allocated by measured usage", f.text)
+    ws.write_number(13, 1, (rep.get("sharedChargeback") or {}).get("measuredPercent", 0.0) / 100.0, f.pct)
     ws.write(12, 0, "Unattributed cost", f.text)
     ws.write_formula(12, 1, f"={cell(last_uc + 2, 2)}" if rep["statement"] else f"={t['unattributed']}", f.money,
                      t["unattributed"])
@@ -185,6 +190,26 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             s.write(nxt + 4, 0, "Share attributed through the project tag", f.label)
             s.write_formula(nxt + 4, 2, f"=IF({cell(nxt + 3, 2)}=0,0,{cell(nxt + 1, 2)}/{cell(nxt + 3, 2)})", f.pct,
                             fd["attributedPercent"] / 100.0)
+
+    # ---------------------------------------------------------------- shared chargeback (per shared resource)
+    sc = rep.get("sharedChargeback") or {"useCases": [], "resources": [], "method": rep.get("sharedCostMethod")}
+    s = wb.add_worksheet("Shared chargeback")
+    s.write(0, 0, f"Shared chargeback: {period_label}", f.title)
+    how = "by fixed percentages" if sc.get("method") == "fixed" else "in proportion to each use case's direct cost"
+    s.write(1, 0, f"Measured usage allocates {sc.get('measuredPercent', 0.0)}% of the shared cost; the rest is split {how}.", f.subtitle)
+    s.write(2, 0, "Foundry rows show only model usage without a project tag; project-tagged usage is charged directly (Summary).", f.subtitle)
+    ucs = sc["useCases"]
+    headers = ["Resource", "Service", "Method", "Signal", "Shared cost"] + [f"Charged to {u}" for u in ucs] + ["Not allocated", "Agent split (measured)"]
+    rows = []
+    for r in sc["resources"]:
+        amounts = {a["workloadid"]: a["amount"] for a in r["allocations"]}
+        agents = ", ".join(f"{a['agentid']} {a['amount']:,.2f}" for a in r.get("agentAllocations", []))
+        rows.append([r["resource"], r["service"], r.get("method", "rule"), r.get("signal", ""), r["cost"]]
+                    + [amounts.get(u, 0.0) for u in ucs] + [r["unallocated"], agents])
+    money = set(range(4, 4 + 1 + len(ucs) + 1))
+    _table(s, f, 3, headers, rows, money, [34, 20, 11, 46, 14] + [16] * len(ucs) + [14, 32],
+           indent_cols={len(headers) - 1})
+    s.freeze_panes(4, 1)
 
     # ---------------------------------------------------------------- tag compliance
     c = rep["compliance"]

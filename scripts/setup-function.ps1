@@ -1,27 +1,32 @@
 <#
 .SYNOPSIS
-  Creates the report's Azure resources in RG-AZEU-AIP-FINOPS-DEV and deploys the Function App code.
+  Creates the report's Azure resources in RG-AZEU-AIP-FINOPS-DEV and publishes the Function App code.
   Every resource is created explicitly and tagged to the AI Platform Resource Tagging Standard v1.0,
   including the ones Azure would otherwise create implicitly (Application Insights, the Flex plan).
 
-  Creates:
-    stazeuaipfindev<suffix>            export storage account + container "exports"   (service = document-store)
-    stazeuaiprptdev<suffix>            Function runtime storage                       (service = app-runtime)
-    appi-azeu-aip-finops-report-dev    Application Insights on the shared workspace   (service = observability)
-    func-azeu-aip-finops-report-dev-<suffix>  Function App, Flex Consumption, Python 3.11 (service = app-runtime)
-    (its Flex Consumption plan)        tagged after creation                          (service = app-runtime)
+  Creates (every name is a parameter; the defaults follow Microsoft's Cloud Adoption Framework abbreviations (st, appi, func)
+  in Infineum's order (region, platform, area, environment); confirm them before the first run):
+    -ExportStorageName   stazeuaipfinopsdev        export storage account + container "exports" (service = document-store)
+    -RuntimeStorageName  stazeuaipfinopsfuncdev    Function runtime storage                     (service = app-runtime)
+    -AppInsightsName     appi-azeu-aip-finops-dev  Application Insights on the shared workspace (service = observability)
+    -FunctionAppName     func-azeu-aip-finops-dev  Function App, Flex Consumption, Python 3.11  (service = app-runtime)
+    (its Flex Consumption plan)                    tagged after creation                        (service = app-runtime)
 
   Commands follow Microsoft's Flex Consumption guide. Run from the repository root after `az login`.
-  Requires: the resource group (Step 1), Contributor on it, and the right to create role assignments on the
-  export storage account (or ask Infra to run step 6).
+  Requires: the resource group (Step 1) and Contributor on it. Granting the Function App read access to the export
+  needs the right to create role assignments; without it, pass -SkipRoleAssignment and the script prints the one
+  role assignment for Infra to make.
 
 .EXAMPLE
-  ./scripts/deploy-function.ps1 -NameSuffix ab12 `
-    -LogAnalyticsWorkspaceId "/subscriptions/<id>/resourceGroups/RG-AZEU-AIP-SHD-DEV/providers/Microsoft.OperationalInsights/workspaces/<workspace>"
+  ./scripts/setup-function.ps1 -SkipRoleAssignment `
+    -LogAnalyticsWorkspaceId "/subscriptions/<id>/resourceGroups/RG-AZEU-AIP-SHD-DEV/providers/Microsoft.OperationalInsights/workspaces/LAW-AZEU-AIP-SHD-DEV"
 #>
 param(
-  [Parameter(Mandatory)] [ValidatePattern('^[a-z0-9]{2,6}$')] [string] $NameSuffix,   # makes global names unique
   [Parameter(Mandatory)] [string] $LogAnalyticsWorkspaceId,                            # the shared workspace in RG-AZEU-AIP-SHD-DEV
+  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $ExportStorageName = "stazeuaipfinopsdev",
+  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $RuntimeStorageName = "stazeuaipfinopsfuncdev",
+  [string] $AppInsightsName = "appi-azeu-aip-finops-dev",
+  [ValidatePattern('^[a-z0-9-]{2,60}$')] [string] $FunctionAppName = "func-azeu-aip-finops-dev",
   [string] $Subscription = "DT AI Platform",
   [string] $ResourceGroup = "RG-AZEU-AIP-FINOPS-DEV",
   [string] $Location = "westeurope",
@@ -30,18 +35,21 @@ param(
   [string] $Owner = "alexandre.brethome@infineum.com",
   [string] $CostCenter = "CC-DnA",
   [string] $SupportGroup = "dna-run-team",
-  [string] $ExpiryDate = "2027-03-31"
+  [string] $ExpiryDate = "2027-03-31",
+  [switch] $SkipRoleAssignment,                        # Infra makes the role assignments instead (printed at the end)
+  # Measured usage (optional): which shared resources to measure per use case
+  [string] $UsageCosmosAccountIds = "",                # comma-separated Cosmos DB account resource IDs
+  [string] $UsageSearchServices = "",                  # comma-separated AI Search service names (logs in the workspace)
+  [string] $UsageLawWorkspaceId = "",                  # Log Analytics workspace (customer) ID holding the logs
+  [string] $UsageLawResourceName = "LAW-AZEU-AIP-SHD-DEV"
 )
 $ErrorActionPreference = "Stop"
 
-# ---- names (storage: 3-24 lowercase letters and digits)
-$exportStorage  = "stazeuaipfindev$NameSuffix"
-$runtimeStorage = "stazeuaiprptdev$NameSuffix"
-$appInsights    = "appi-azeu-aip-finops-report-dev"
-$functionApp    = "func-azeu-aip-finops-report-dev-$NameSuffix"
-foreach ($n in @($exportStorage, $runtimeStorage)) {
-  if ($n.Length -gt 24) { throw "Storage name '$n' is over 24 characters; use a shorter -NameSuffix." }
-}
+# ---- names: passed in (agreed convention), never generated
+$exportStorage  = $ExportStorageName
+$runtimeStorage = $RuntimeStorageName
+$appInsights    = $AppInsightsName
+$functionApp    = $FunctionAppName
 
 # ---- tags: the FinOps group's tags (Step 1) + each resource's own (standard, sections 4 and 6.2)
 $groupTags = @("platform=aip", "workloadid=finops", "environment=dev", "owner=$Owner", "costcenter=$CostCenter",
@@ -83,16 +91,23 @@ if ($planId) { az tag update --resource-id $planId --operation Merge --tags (Tag
 Write-Host "6/8 Managed identity, with read access to the export container only"
 $principalId = az functionapp identity assign --resource-group $ResourceGroup --name $functionApp --query principalId -o tsv
 $exportsId = az storage account show --name $exportStorage --resource-group $ResourceGroup --query id -o tsv
-az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal `
-  --role "Storage Blob Data Reader" --scope "$exportsId/blobServices/default/containers/$ExportsContainer" | Out-Null
+$exportsScope = "$exportsId/blobServices/default/containers/$ExportsContainer"
+if (-not $SkipRoleAssignment) {
+  az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal `
+    --role "Storage Blob Data Reader" --scope $exportsScope | Out-Null
+} else {
+  Write-Host "    Skipped: Infra makes this role assignment (printed at the end)."
+}
 
 Write-Host "7/8 App settings"
 $blobUrl = (az storage account show --name $exportStorage --resource-group $ResourceGroup --query primaryEndpoints.blob -o tsv).TrimEnd('/')
 az functionapp config appsettings set --resource-group $ResourceGroup --name $functionApp --settings `
   "EXPORTS_ACCOUNT_URL=$blobUrl" "EXPORTS_CONTAINER=$ExportsContainer" "EXPORTS_PREFIX=$ExportsPrefix" `
-  "AIP_SUBSCRIPTION_IDS=$subscriptionId" | Out-Null
+  "AIP_SUBSCRIPTION_IDS=$subscriptionId" "USAGE_COSMOS_ACCOUNT_IDS=$UsageCosmosAccountIds" `
+  "USAGE_SEARCH_SERVICES=$UsageSearchServices" "USAGE_LAW_WORKSPACE_ID=$UsageLawWorkspaceId" `
+  "USAGE_LAW_RESOURCE_NAME=$UsageLawResourceName" | Out-Null
 
-Write-Host "8/8 Package and deploy (remote build installs requirements.txt)"
+Write-Host "8/8 Package and publish the code (remote build installs requirements.txt)"
 $zip = Join-Path ([System.IO.Path]::GetTempPath()) "aip-finops-report-api.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $PSScriptRoot "..\api\*") -DestinationPath $zip
@@ -109,4 +124,17 @@ Write-Host "  1. Create the Cost Management export to that storage account and c
 Write-Host "  2. Then set its directory:"
 Write-Host "     az functionapp config appsettings set -g $ResourceGroup -n $functionApp --settings EXPORTS_PREFIX=<directory>"
 Write-Host "  3. Check the tags: ./scripts/check-tags.ps1"
-Write-Host "  Note: the role assignment can take a few minutes to apply."
+if ($SkipRoleAssignment) {
+  Write-Host ""
+  Write-Host "For Infra (one role assignment): give the Function App's managed identity read access to the export container:"
+  Write-Host "  Principal (object) ID : $principalId"
+  Write-Host "  Role                  : Storage Blob Data Reader"
+  Write-Host "  Scope                 : $exportsScope"
+  Write-Host "  Command               : az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role `"Storage Blob Data Reader`" --scope $exportsScope"
+}
+Write-Host ""
+Write-Host "For measured usage, the same identity ($principalId) also needs (Infra):"
+Write-Host "  Monitoring Reader     on RG-AZEU-AIP-SHD-DEV      (Cosmos DB metrics per container)"
+Write-Host "  Log Analytics Reader  on LAW-AZEU-AIP-SHD-DEV     (AI Search query logs, ingestion per source)"
+Write-Host "  and AI Search diagnostic setting: operation logs sent to LAW-AZEU-AIP-SHD-DEV"
+Write-Host "  Note: role assignments can take a few minutes to apply."

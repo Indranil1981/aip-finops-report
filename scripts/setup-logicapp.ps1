@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Deploys one report workflow (Logic App) from a parameter file. One parameter file per report.
+  Creates or updates one report workflow (Logic App) from a parameter file. One parameter file per report.
 
 .EXAMPLE
   Copy-Item logicapp/parameters.monthly-dev.example.json logicapp/parameters.monthly-dev.json   # then edit it
-  ./scripts/deploy-logicapp.ps1 -FunctionAppName func-azeu-aip-finops-report-dev-<suffix> `
+  ./scripts/setup-logicapp.ps1 -FunctionAppName func-azeu-aip-finops-dev `
     -ParametersFile logicapp/parameters.monthly-dev.json
 #>
 param(

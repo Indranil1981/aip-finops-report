@@ -1,23 +1,28 @@
-# One-week test plan (DEV)
+# POC test plan (DEV)
 
-| Day | Work | Done when |
-|---|---|---|
-| 1 | Create the Cost Management export if it doesn't exist (first data takes up to a day). Ask Alex about a mailbox (see production-email.md). Confirm access: Contributor on the report resource group; read access to the export storage | Export created; access confirmed |
-| 1 | Run locally: tests, then a workbook from the sample export (README, section 1) | 43 tests pass; workbook opens in Excel |
-| 2 | Deploy the report resources (`scripts/deploy-function.ps1`); create the export to the storage it prints; run `scripts/check-tags.ps1` | Health check returns ok; the tag check passes for the three DEV groups |
-| 3 | Deploy the monthly report workflow (`scripts/deploy-logicapp.ps1`, sendMode `outlook`); authorise the Outlook connection; Run | **The first email arrives with the workbook attached** |
-| 4 | Validate on real DEV data: totals in the workbook against Cost Management cost analysis (same scope, month and cost type); change recipients and the schedule in the parameter file and redeploy; deploy the weekly month-to-date report | Totals match; changes needed no code |
-| 4 | Failure test: set a wrong period (for example 2026-13) and Run | The run fails and the alert email arrives |
-| 5 | Switch to the shared mailbox if it's ready (sendMode `graph`); demo to Alex; hand the deployment over to Cristian | Demo done; handover notes written |
+Infra creates and owns every resource. Accenture provides the code package, the templates and this checklist, generates
+test usage and checks the results. Nothing here is created by Accenture.
+
+## Order of work
+
+| # | Who | What | Done when |
+|---|---|---|---|
+| 1 | Infra | Groups, tags and the use-case test resources (the Infra task); tag inheritance on | `scripts/check-tags.ps1` reports no problems apart from the deliberately untagged storage account |
+| 2 | Infra | Report resources and their settings (`docs/infra-handover.md`); `scripts/setup-function.ps1` can do it | The Function App answers its health check |
+| 3 | Infra | The Cost Management export into the export storage account | The first daily files arrive in `exports/aip/focus-daily` |
+| 4 | Infra | The monthly report Logic App (`scripts/setup-logicapp.ps1`, sendMode `outlook`); the Office 365 connection signed in by the sending mailbox | A manual run sends the email |
+| 5 | Accenture | Test model calls through the ACC project; usage in the `trc-` and `cae-` Cosmos DB containers and in AI Search indexes | Usage visible in Azure Monitor and the workspace |
+| 6 | Accenture with Infra | Check the workbook against Cost Management (same scope, month and cost type) | The checks below pass |
 
 ## Acceptance checks
 
-| # | Check | Pass when |
+| # | Check | Passes when |
 |---|---|---|
-| 1 | Scheduled run | The email arrives at the scheduled time with `aip-chargeback-<YYYY-MM>.xlsx` attached |
-| 2 | On demand | Logic App > Run sends the report straight away |
-| 3 | Configurable recipients | Editing `recipients` and redeploying changes who receives it; an address outside `allowedDomain` is dropped |
-| 4 | Configurable schedule and period | Editing `recurrence` and `period` changes when and what is sent, with no code change |
-| 5 | Correct figures | The Summary total equals the Cost Management total for the same month; "Statement reconciles" shows Yes |
-| 6 | Failure alert | A failed run emails the alert address |
-| 7 | No sensitive data in run history | In the Logic App run history, the Build_report and send steps show their inputs and outputs as secured |
+| 1 | Reconciliation | The Summary sheet says the statement reconciles with the export total |
+| 2 | Model cost per use case | Cost analysis on the shared Foundry, filtered by the project tag, matches ACC's model cost in the report |
+| 3 | Per agent | The By agent sheet shows TRC and CAE |
+| 4 | Measured usage | The Shared chargeback sheet shows Method = measured for Cosmos DB and AI Search, and the share of shared cost allocated by measured usage |
+| 5 | Tag compliance | The deliberately untagged storage account appears on the Tag compliance sheet |
+| 6 | Recipients | Changing `recipients` in the Logic App changes who receives the report; an address outside `allowedDomain` is dropped |
+| 7 | Failure alert | A forced failure (wrong function key) emails the report owner |
+| 8 | On demand | Running the Logic App manually sends the report at once |

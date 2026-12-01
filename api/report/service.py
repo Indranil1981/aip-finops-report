@@ -28,7 +28,8 @@ class ReportResult:
     report: dict
 
 
-def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, today: date | None = None) -> ReportResult:
+def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, today: date | None = None,
+             usage: dict | None = None, usage_collector=None) -> ReportResult:
     today = today or datetime.now(timezone.utc).date()
     period = periods.resolve(spec, today)
     runs = latest_run_per_period(exports_store, settings.exports_prefix)
@@ -36,7 +37,14 @@ def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, 
         raise NoData(f"No Cost Management export data for {period}.")
     folder, blobs = runs[period]
     rows = load_rows(exports_store, blobs, rules, period, settings.subscription_ids)
-    rep = build_report(rows, rules, period)
+    notes = []
+    if usage is None and usage_collector is not None:
+        try:
+            usage, notes = usage_collector(settings, period)
+        except Exception as exc:  # the report still runs, with the agreed rule
+            usage, notes = {}, [f"Measured usage not collected ({exc}); shared costs split by the agreed rule."]
+    rep = build_report(rows, rules, period, usage or {})
+    rep["warnings"].extend(notes)
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
     partial = periods.is_partial(period, today)
     label = periods.label(period)
@@ -64,7 +72,9 @@ def to_payload(result: ReportResult) -> dict:
 
 def generate_from_env(spec: str | None) -> ReportResult:  # pragma: no cover - needs Azure
     from chargeback.store import BlobStore
+    from chargeback.usage import collect_from_env
 
     settings = Settings.from_env()
     rules = Rules.load(settings.rules_path)
-    return generate(BlobStore(settings.exports_account_url, settings.exports_container), settings, rules, spec)
+    return generate(BlobStore(settings.exports_account_url, settings.exports_container), settings, rules, spec,
+                    usage_collector=collect_from_env)

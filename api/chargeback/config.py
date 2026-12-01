@@ -26,6 +26,9 @@ class Rules:
     foundry_projects: dict = field(default_factory=dict)   # Foundry project name -> workloadid
     foundry_agent_tag: str = "agent.name"        # tag Foundry adds when an agent calls a model (from November 2026)
     foundry_agents: dict = field(default_factory=dict)     # Foundry agent name -> agentid (unmapped names are used as is)
+    # Measured usage: ordered (text, workloadid, agentid) rules; a usage key (container, index, resource ID) containing
+    # the text belongs to that use case (and agent). First match wins, so list specific texts first.
+    usage_mapping: list = field(default_factory=list)
     mandatory_tags: tuple = MANDATORY_TAGS
 
     @classmethod
@@ -39,10 +42,20 @@ class Rules:
             foundry_projects={k.lower(): v.lower() for k, v in data.get("foundryProjects", {}).items()},
             foundry_agent_tag=data.get("foundryAgentTag", "agent.name").lower(),
             foundry_agents={k.lower(): v.lower() for k, v in data.get("foundryAgents", {}).items()},
+            usage_mapping=[(m["contains"].lower(), m["workloadid"].lower(), (m.get("agentid") or "").lower())
+                           for m in data.get("usageMapping", [])],
             mandatory_tags=tuple(data.get("mandatoryTags", MANDATORY_TAGS)),
         )
         rules.validate()
         return rules
+
+    def map_usage_key(self, key: str):
+        """Returns (workloadid, agentid) for a usage key, or None if no rule matches."""
+        k = (key or "").lower()
+        for text, workload, agent in self.usage_mapping:
+            if text and text in k:
+                return workload, agent
+        return None
 
     def validate(self) -> None:
         if self.method not in ("proportional", "fixed"):
@@ -65,6 +78,10 @@ class Settings:
     months_to_build: int = 2          # current and previous month on each daily run
     rules_path: str = str(Path(__file__).resolve().parent.parent / "rules.json")
     require_principal: bool = True    # reject API calls that don't come through Static Web Apps sign-in
+    usage_cosmos_account_ids: tuple = ()   # Cosmos DB account resource IDs to measure per container
+    usage_search_services: tuple = ()      # AI Search service names to measure per index (logs in the workspace)
+    usage_law_workspace_id: str = ""       # Log Analytics workspace (customer) ID holding the logs
+    usage_law_resource_name: str = ""      # the workspace's resource name, to measure its own ingestion per source
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -78,4 +95,8 @@ class Settings:
             months_to_build=int(os.environ.get("MONTHS_TO_BUILD", "2")),
             rules_path=os.environ.get("RULES_PATH", cls.rules_path),
             require_principal=os.environ.get("REQUIRE_PRINCIPAL", "true").lower() != "false",
+            usage_cosmos_account_ids=tuple(x.strip() for x in os.environ.get("USAGE_COSMOS_ACCOUNT_IDS", "").split(",") if x.strip()),
+            usage_search_services=tuple(x.strip() for x in os.environ.get("USAGE_SEARCH_SERVICES", "").split(",") if x.strip()),
+            usage_law_workspace_id=os.environ.get("USAGE_LAW_WORKSPACE_ID", ""),
+            usage_law_resource_name=os.environ.get("USAGE_LAW_RESOURCE_NAME", ""),
         )

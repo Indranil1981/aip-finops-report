@@ -33,7 +33,9 @@ def _sorted_rows(d: dict, key_names: tuple) -> list:
     return sorted(rows, key=lambda r: -r["cost"])
 
 
-def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
+def build_report(rows: list[CostRow], rules: Rules, period: str, usage: dict | None = None) -> dict:
+    """usage: optional measured usage per shared resource for the period:
+    {resource name (case-insensitive): {"signal": "...", "units": {usage key: amount}}}."""
     total = 0.0
     direct = defaultdict(float)                 # workloadid -> cost
     cost_centres = defaultdict(Counter)         # workloadid -> Counter(costcenter -> cost)
@@ -54,6 +56,7 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
     unknown_projects = Counter()
     shared_cc_moved = defaultdict(float)
     foundry_total = 0.0                         # model cost on shared Foundry resources
+    pool_by_resource = defaultdict(float)       # (resource name, resource group, service) -> shared-consumption cost
     foundry_attributed = 0.0                    # of which charged to a use case through the project tag
 
     for row in rows:
@@ -106,6 +109,7 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
             model = tags.get("chargebackmodel", "").lower()
             if model == SHARED_CONSUMPTION:
                 shared_pool += c
+                pool_by_resource[(row.resource_name or row.resource_id or "(unnamed)", row.resource_group, service)] += c
             else:
                 if model != PLATFORM_BASELINE:
                     unknown_model_cost += c
@@ -136,12 +140,35 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
     for row_cc, cost in shared_cc_moved.items():
         by_costcenter[row_cc] -= cost
 
-    # ---- share out the shared pool
-    shares, unallocated = _allocate(shared_pool, direct, rules, warnings)
+    # ---- share out the shared pool, resource by resource: measured usage where available, the rule otherwise
+    rule_weights = _rule_weights(direct, rules, warnings, shared_pool)
+    usage_lc = {k.lower(): v for k, v in (usage or {}).items()}
+    shares = defaultdict(float)
+    unallocated = 0.0
+    measured_cost = 0.0
+    shared_chargeback = []
+    for (name, group, svc), cost in sorted(pool_by_resource.items(), key=lambda kv: -kv[1]):
+        entry = usage_lc.get((name or "").lower())
+        alloc, agent_alloc, method, signal = _allocate_resource(cost, entry, rule_weights, rules, warnings, name)
+        rule_part = alloc.pop("__rule_part__", 0.0)
+        if method == "measured":
+            measured_cost += cost - rule_part
+        for w, amount in alloc.items():
+            shares[w] += amount
+        left = cost - sum(alloc.values())
+        unallocated += left
+        shared_chargeback.append({
+            "resource": name, "resourceGroup": group, "service": svc, "cost": _r(cost),
+            "method": method, "signal": signal,
+            "allocations": [{"workloadid": w, "amount": _r(a)} for w, a in sorted(alloc.items(), key=lambda kv: -kv[1])],
+            "agentAllocations": [{"workloadid": w, "agentid": ag, "amount": _r(a)} for (w, ag), a in sorted(agent_alloc.items())],
+            "unallocated": _r(left),
+        })
+    use_cases = sorted(shares, key=lambda w: -shares[w])
 
     statement = []
-    for workload in sorted(direct, key=lambda w: -direct[w]):
-        cc_counter = cost_centres[workload]
+    for workload in sorted(set(direct) | set(shares), key=lambda w: -(direct.get(w, 0.0) + shares.get(w, 0.0))):
+        cc_counter = cost_centres.get(workload) or Counter()
         cc = cc_counter.most_common(1)[0][0] if cc_counter else ""
         if len(cc_counter) > 1:
             warnings.append(f"Use case '{workload}' carries more than one costcenter value: {sorted(cc_counter)}.")
@@ -149,11 +176,11 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
         statement.append({
             "workloadid": workload,
             "costcenter": cc,
-            "direct": _r(direct[workload]),
+            "direct": _r(direct.get(workload, 0.0)),
             "fromFoundryProject": _r(from_project.get(workload, 0.0)),
             "sharedShare": _r(share),
             "sharePercent": _r(100.0 * share / shared_pool) if shared_pool else 0.0,
-            "total": _r(direct[workload] + share),
+            "total": _r(direct.get(workload, 0.0) + share),
         })
 
     charged = sum(direct.values()) + sum(shares.values())
@@ -190,6 +217,13 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
         },
         "statement": statement,
         "reconciles": reconciles,
+        "sharedChargeback": {
+            "useCases": use_cases,
+            "method": rules.method,
+            "measuredCost": _r(measured_cost),
+            "measuredPercent": _r(100.0 * measured_cost / shared_pool) if shared_pool else 0.0,
+            "resources": shared_chargeback,
+        },
         "foundry": {
             "sharedFoundryModelCost": _r(foundry_total),
             "attributedByProjectTag": _r(foundry_attributed),
@@ -214,32 +248,68 @@ def build_report(rows: list[CostRow], rules: Rules, period: str) -> dict:
     }
 
 
-def _allocate(pool: float, direct: dict, rules: Rules, warnings: list) -> tuple[dict, float]:
-    """Returns (shares per use case, unallocated remainder)."""
-    if pool == 0:
-        return {}, 0.0
+def _rule_weights(direct: dict, rules: Rules, warnings: list, pool: float) -> dict:
+    """Weights per use case for the agreed rule (sum <= 1); warnings explain anything left unallocated."""
+    if not pool:
+        return {}
     if not direct:
         warnings.append("Shared-consumption cost exists but no use case has direct cost; it stays unallocated.")
-        return {}, pool
-
+        return {}
     if rules.method == "fixed":
-        shares = {}
         for workload in direct:
             if workload not in rules.fixed_percentages:
                 warnings.append(f"Use case '{workload}' has no fixed percentage in rules.json; it receives no shared cost.")
+        weights = {}
         for workload, pct in rules.fixed_percentages.items():
             if workload in direct:
-                shares[workload] = pool * pct / 100.0
+                weights[workload] = pct / 100.0
             else:
                 warnings.append(f"rules.json gives '{workload}' {pct}% but it has no cost this month; its part stays unallocated.")
-        return shares, pool - sum(shares.values())
-
+        return weights
     base = sum(v for v in direct.values() if v > 0)
     if base <= 0:
         warnings.append("Use cases have no positive direct cost to share in proportion to; shared cost stays unallocated.")
-        return {}, pool
-    shares = {w: pool * max(v, 0.0) / base for w, v in direct.items()}
-    return shares, 0.0
+        return {}
+    return {w: max(v, 0.0) / base for w, v in direct.items()}
+
+
+def _allocate_resource(cost: float, entry, rule_weights: dict, rules: Rules, warnings: list, name: str):
+    """Splits one shared resource. Returns (allocations, agent allocations, method, signal).
+
+    Measured: the cost is split by each use case's share of the resource's measured usage; usage that matches no
+    mapping rule is split by the agreed rule, and reported. Rule: the agreed rule's weights.
+    The allocations dict may carry "__rule_part__": the amount split by the rule inside a measured resource."""
+    alloc, agent_alloc = defaultdict(float), defaultdict(float)
+    units = (entry or {}).get("units") or {}
+    total = sum(v for v in units.values() if v and v > 0)
+    if entry and total > 0:
+        mapped, unmapped = defaultdict(float), 0.0
+        for key, value in units.items():
+            if not value or value <= 0:
+                continue
+            target = rules.map_usage_key(key)
+            if target:
+                mapped[target] += value
+            else:
+                unmapped += value
+        if mapped:
+            for (workload, agent), value in mapped.items():
+                amount = cost * value / total
+                alloc[workload] += amount
+                if agent:
+                    agent_alloc[(workload, agent)] += amount
+            rule_part = cost * unmapped / total
+            if unmapped:
+                warnings.append(f"{name}: {round(100 * unmapped / total, 1)}% of measured usage matches no use case in "
+                                "rules.json (usageMapping); that part was split by the agreed rule.")
+                for workload, weight in rule_weights.items():
+                    alloc[workload] += rule_part * weight
+            alloc["__rule_part__"] = rule_part
+            return dict(alloc), dict(agent_alloc), "measured", entry.get("signal", "measured usage")
+        warnings.append(f"{name}: measured usage found, but none matches a use case in rules.json; split by the agreed rule.")
+    for workload, weight in rule_weights.items():
+        alloc[workload] += cost * weight
+    return dict(alloc), dict(agent_alloc), "rule", "agreed rule (" + rules.method + ")"
 
 
 def statement_csv(report: dict) -> str:

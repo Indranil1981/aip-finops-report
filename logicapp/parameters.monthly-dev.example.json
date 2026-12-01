@@ -3,7 +3,7 @@
   "contentVersion": "1.0.0.0",
   "parameters": {
     "workflowName": {
-      "value": "la-azeu-aip-finops-report-monthly-dev"
+      "value": "logic-azeu-aip-finops-monthly-dev"
     },
     "recurrence": {
       "value": {
