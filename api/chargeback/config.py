@@ -1,0 +1,81 @@
+"""Settings, read from environment variables (Function App settings) and the versioned rules file."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# The eleven mandatory tags of the AI Platform Resource Tagging Standard v1.0 (section 2).
+MANDATORY_TAGS = (
+    "platform", "workloadid", "environment", "owner", "costcenter", "criticality",
+    "dataclassification", "supportgroup", "lifecyclestatus", "service", "sharedresource",
+)
+PLATFORM_SHARED = "platform-shared"
+SHARED_CONSUMPTION = "shared-consumption"
+PLATFORM_BASELINE = "platform-baseline"
+
+
+@dataclass
+class Rules:
+    """How shared platform costs are split. Versioned in rules.json, so changes are reviewed in Git."""
+    method: str = "proportional"                 # "proportional" (to direct cost) or "fixed"
+    fixed_percentages: dict = field(default_factory=dict)  # workloadid -> percent, used when method == "fixed"
+    cost_column: str = "EffectiveCost"           # EffectiveCost (amortised) or BilledCost (actual)
+    foundry_project_tag: str = "project"         # tag Foundry adds to usage of models sold by Azure (preview)
+    foundry_projects: dict = field(default_factory=dict)   # Foundry project name -> workloadid
+    foundry_agent_tag: str = "agent.name"        # tag Foundry adds when an agent calls a model (from November 2026)
+    foundry_agents: dict = field(default_factory=dict)     # Foundry agent name -> agentid (unmapped names are used as is)
+    mandatory_tags: tuple = MANDATORY_TAGS
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Rules":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        rules = cls(
+            method=data.get("sharedCostMethod", "proportional"),
+            fixed_percentages={k.lower(): float(v) for k, v in data.get("fixedPercentages", {}).items()},
+            cost_column=data.get("costColumn", "EffectiveCost"),
+            foundry_project_tag=data.get("foundryProjectTag", "project").lower(),
+            foundry_projects={k.lower(): v.lower() for k, v in data.get("foundryProjects", {}).items()},
+            foundry_agent_tag=data.get("foundryAgentTag", "agent.name").lower(),
+            foundry_agents={k.lower(): v.lower() for k, v in data.get("foundryAgents", {}).items()},
+            mandatory_tags=tuple(data.get("mandatoryTags", MANDATORY_TAGS)),
+        )
+        rules.validate()
+        return rules
+
+    def validate(self) -> None:
+        if self.method not in ("proportional", "fixed"):
+            raise ValueError(f"sharedCostMethod must be 'proportional' or 'fixed', not {self.method!r}")
+        if self.cost_column not in ("EffectiveCost", "BilledCost"):
+            raise ValueError(f"costColumn must be 'EffectiveCost' or 'BilledCost', not {self.cost_column!r}")
+        if self.method == "fixed":
+            total = sum(self.fixed_percentages.values())
+            if abs(total - 100.0) > 0.001:
+                raise ValueError(f"fixedPercentages must add up to 100, not {total}")
+
+
+@dataclass
+class Settings:
+    exports_account_url: str = ""     # https://<account>.blob.core.windows.net
+    exports_container: str = "exports"
+    exports_prefix: str = ""          # directory path of the export inside the container
+    results_container: str = "chargeback"
+    subscription_ids: tuple = ()      # AI Platform subscriptions to include; empty = all in the export
+    months_to_build: int = 2          # current and previous month on each daily run
+    rules_path: str = str(Path(__file__).resolve().parent.parent / "rules.json")
+    require_principal: bool = True    # reject API calls that don't come through Static Web Apps sign-in
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        subs = os.environ.get("AIP_SUBSCRIPTION_IDS", "")
+        return cls(
+            exports_account_url=os.environ.get("EXPORTS_ACCOUNT_URL", ""),
+            exports_container=os.environ.get("EXPORTS_CONTAINER", "exports"),
+            exports_prefix=os.environ.get("EXPORTS_PREFIX", ""),
+            results_container=os.environ.get("RESULTS_CONTAINER", "chargeback"),
+            subscription_ids=tuple(s.strip().lower() for s in subs.split(",") if s.strip()),
+            months_to_build=int(os.environ.get("MONTHS_TO_BUILD", "2")),
+            rules_path=os.environ.get("RULES_PATH", cls.rules_path),
+            require_principal=os.environ.get("REQUIRE_PRINCIPAL", "true").lower() != "false",
+        )

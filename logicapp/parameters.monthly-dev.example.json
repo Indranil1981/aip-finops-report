@@ -1,0 +1,70 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "workflowName": {
+      "value": "la-azeu-aip-finops-report-monthly-dev"
+    },
+    "recurrence": {
+      "value": {
+        "frequency": "Month",
+        "interval": 1,
+        "schedule": {
+          "monthDays": [
+            2
+          ],
+          "hours": [
+            7
+          ],
+          "minutes": [
+            0
+          ]
+        },
+        "timeZone": "GMT Standard Time"
+      }
+    },
+    "functionUrl": {
+      "value": "https://<function app name>.azurewebsites.net"
+    },
+    "period": {
+      "value": "previous-month"
+    },
+    "recipients": {
+      "value": [
+        "alexandre.brethome@infineum.com"
+      ]
+    },
+    "allowedDomain": {
+      "value": "infineum.com"
+    },
+    "subjectPrefix": {
+      "value": "AI Platform chargeback report"
+    },
+    "sendMode": {
+      "value": "outlook"
+    },
+    "senderMailbox": {
+      "value": ""
+    },
+    "alertEmail": {
+      "value": "<your email>"
+    },
+    "tags": {
+      "value": {
+        "platform": "aip",
+        "workloadid": "finops",
+        "environment": "dev",
+        "owner": "alexandre.brethome@infineum.com",
+        "costcenter": "CC-DnA",
+        "criticality": "low",
+        "dataclassification": "confidential",
+        "supportgroup": "dna-run-team",
+        "lifecyclestatus": "pilot",
+        "expirydate": "2027-03-31",
+        "service": "observability",
+        "sharedresource": "false",
+        "managedby": "arm:aip-finops-report"
+      }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). foundryProjects maps each Foundry project (one per use case, on the shared Foundry resource) to its workloadid. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is.",
+  "sharedCostMethod": "proportional",
+  "fixedPercentages": {},
+  "costColumn": "EffectiveCost",
+  "mandatoryTags": [
+    "platform",
+    "workloadid",
+    "environment",
+    "owner",
+    "costcenter",
+    "criticality",
+    "dataclassification",
+    "supportgroup",
+    "lifecyclestatus",
+    "service",
+    "sharedresource"
+  ],
+  "foundryProjectTag": "project",
+  "foundryProjects": {
+    "proj-azeu-aip-acc-dev": "acc"
+  },
+  "foundryAgentTag": "agent.name",
+  "foundryAgents": {}
+}

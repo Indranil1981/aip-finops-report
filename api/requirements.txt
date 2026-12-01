@@ -1,0 +1,8 @@
+# Azure Functions Python worker and Azure SDKs (managed identity access to the export)
+azure-functions>=1.20,<2
+azure-identity>=1.17,<2
+azure-storage-blob>=12.20,<13
+# Excel workbook
+xlsxwriter>=3.2,<4
+# Parquet export support
+pyarrow>=16,<22
