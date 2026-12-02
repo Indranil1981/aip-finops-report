@@ -1,4 +1,4 @@
-"""Turns a period setting from the Logic App into a month (YYYY-MM)."""
+"""Turns a period setting (REPORT_PERIOD, or the request) into a month (YYYY-MM)."""
 from __future__ import annotations
 
 import re

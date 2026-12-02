@@ -254,5 +254,32 @@ class MeasuredUsage(unittest.TestCase):
         self.assertTrue(rep["reconciles"])
 
 
+class PocRules(unittest.TestCase):
+    """The shipped rules.json maps the POC's two use cases: ACC (with agents TRC and CAE) and the test use case."""
+
+    def setUp(self):
+        from chargeback.config import Settings
+        self.rules = Rules.load(Settings.rules_path)
+
+    def test_test_use_case_project_and_prefix_are_mapped(self):
+        foundry = lambda cost, project: row(cost, workloadid="platform-shared", costcenter="CC-AIP", service="model-hosting",
+                                            sharedresource="true", chargebackmodel="shared-consumption", project=project)
+        cosmos = CostRow("2026-11", 100, "GBP", "sub", "/r/cosmos", "cosmos-azeu-aip-shd-aif-dev", "type", "svc", "rg",
+                         "Usage", dict(FULL, workloadid="platform-shared", costcenter="CC-AIP", service="data-platform",
+                                       sharedresource="true", chargebackmodel="shared-consumption"))
+        rows = [row(50, workloadid="acc", costcenter="CC-ACC", service="app-runtime", agentid="trc"),
+                foundry(30, "PROJ-AZEU-AIP-ACC-DEV"), foundry(20, "PROJ-AZEU-AIP-TST-DEV"), cosmos]
+        usage = {"cosmos-azeu-aip-shd-aif-dev": {"signal": "request units",
+                                                 "units": {"trc-telemetry": 50, "cae-telemetry": 30, "tst-telemetry": 20}}}
+        rep = build_report(rows, self.rules, "2026-11", usage)
+        s = {x["workloadid"]: x for x in rep["statement"]}
+        self.assertEqual((s["acc"]["fromFoundryProject"], s["tst"]["fromFoundryProject"]), (30.0, 20.0))  # uppercase names match
+        c = next(r for r in rep["sharedChargeback"]["resources"] if r["resource"].startswith("cosmos"))
+        self.assertEqual(c["method"], "measured")
+        self.assertEqual({a["workloadid"]: a["amount"] for a in c["allocations"]}, {"acc": 80.0, "tst": 20.0})
+        self.assertEqual({a["agentid"]: a["amount"] for a in c["agentAllocations"]}, {"trc": 50.0, "cae": 30.0})
+        self.assertTrue(rep["reconciles"])
+
+
 if __name__ == "__main__":
     unittest.main()

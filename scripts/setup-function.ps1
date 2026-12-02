@@ -31,9 +31,9 @@ param(
   [string] $ResourceGroup = "RG-AZEU-AIP-FINOPS-DEV",
   [string] $Location = "westeurope",
   [string] $ExportsContainer = "exports",
-  [string] $ExportsPrefix = "",                       # set later, once the export exists (command printed at the end)
+  [string] $ExportsPrefix = "aip/focus-daily",        # the export's folder in the exports container
   [string] $Owner = "alexandre.brethome@infineum.com",
-  [string] $CostCenter = "CC-DnA",
+  [string] $CostCenter = "CC-DnA",                     # placeholder: use the cost centre code confirmed by finance
   [string] $SupportGroup = "dna-run-team",
   [string] $ExpiryDate = "2027-03-31",
   [switch] $SkipRoleAssignment,                        # Infra makes the role assignments instead (printed at the end)
@@ -41,7 +41,20 @@ param(
   [string] $UsageCosmosAccountIds = "",                # comma-separated Cosmos DB account resource IDs
   [string] $UsageSearchServices = "",                  # comma-separated AI Search service names (logs in the workspace)
   [string] $UsageLawWorkspaceId = "",                  # Log Analytics workspace (customer) ID holding the logs
-  [string] $UsageLawResourceName = "LAW-AZEU-AIP-SHD-DEV"
+  [string] $UsageLawResourceName = "LAW-AZEU-AIP-SHD-DEV",
+  # Schedule and email (the Function App schedules and emails the report itself; see api/report/mailer.py)
+  [string] $ReportSchedule = "0 0 7 2 * *",            # NCRONTAB, UTC: 07:00 on the 2nd of each month
+  [ValidateSet("previous-month", "month-to-date")] [string] $ReportPeriod = "month-to-date",   # previous-month after the POC
+  [string] $ReportRecipients = "",                     # comma-separated Infineum addresses
+  [string] $ReportAllowedDomains = "infineum.com",          # comma-separated
+  [string] $ReportSender = "",                         # the sender address the mail route allows
+  [string] $ReportSubjectPrefix = "AI Platform chargeback",
+  [string] $SmtpHost = "",
+  [string] $SmtpPort = "587",
+  [ValidateSet("starttls", "ssl", "none")] [string] $SmtpSecurity = "starttls",
+  [string] $SmtpUsernameSecretUri = "",                # Key Vault secret URI; leave empty for an IP-allowlisted server
+  [string] $SmtpPasswordSecretUri = "",                # Key Vault secret URI; leave empty for an IP-allowlisted server
+  [hashtable] $ExtraSettings = @{}                     # any optional email setting from docs/email.md, e.g. @{ REPORT_CC = "x@infineum.com" }
 )
 $ErrorActionPreference = "Stop"
 
@@ -107,6 +120,18 @@ az functionapp config appsettings set --resource-group $ResourceGroup --name $fu
   "USAGE_SEARCH_SERVICES=$UsageSearchServices" "USAGE_LAW_WORKSPACE_ID=$UsageLawWorkspaceId" `
   "USAGE_LAW_RESOURCE_NAME=$UsageLawResourceName" | Out-Null
 
+$smtpUser = if ($SmtpUsernameSecretUri) { "@Microsoft.KeyVault(SecretUri=$SmtpUsernameSecretUri)" } else { "" }
+$smtpPass = if ($SmtpPasswordSecretUri) { "@Microsoft.KeyVault(SecretUri=$SmtpPasswordSecretUri)" } else { "" }
+az functionapp config appsettings set --resource-group $ResourceGroup --name $functionApp --settings `
+  "REPORT_SCHEDULE=$ReportSchedule" "REPORT_PERIOD=$ReportPeriod" "REPORT_RECIPIENTS=$ReportRecipients" `
+  "REPORT_ALLOWED_DOMAINS=$ReportAllowedDomains" "REPORT_SENDER=$ReportSender" "REPORT_SUBJECT_PREFIX=$ReportSubjectPrefix" `
+  "SMTP_HOST=$SmtpHost" "SMTP_PORT=$SmtpPort" "SMTP_SECURITY=$SmtpSecurity" `
+  "SMTP_USERNAME=$smtpUser" "SMTP_PASSWORD=$smtpPass" | Out-Null
+if ($ExtraSettings.Count -gt 0) {
+  $extra = $ExtraSettings.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
+  az functionapp config appsettings set --resource-group $ResourceGroup --name $functionApp --settings @extra | Out-Null
+}
+
 Write-Host "8/8 Package and publish the code (remote build installs requirements.txt)"
 $zip = Join-Path ([System.IO.Path]::GetTempPath()) "aip-finops-report-api.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
@@ -120,10 +145,10 @@ Write-Host "Done."
 Write-Host "  Function URL : https://$hostName   (health: /api/health)"
 Write-Host "  Export target: storage account $exportStorage, container $ExportsContainer"
 Write-Host "Next:"
-Write-Host "  1. Create the Cost Management export to that storage account and container (brief, section 5)."
-Write-Host "  2. Then set its directory:"
-Write-Host "     az functionapp config appsettings set -g $ResourceGroup -n $functionApp --settings EXPORTS_PREFIX=<directory>"
-Write-Host "  3. Check the tags: ./scripts/check-tags.ps1"
+Write-Host "  1. Create the Cost Management export into that storage account and container, folder $ExportsPrefix (task, section 5)."
+Write-Host "  2. Create the action group and the failed-run alert on Application Insights (task, section 4)."
+Write-Host "  3. If any email setting was left empty, set it once the mail route is confirmed (task, sections 7 and 8)."
+Write-Host "  4. Check the tags: ./scripts/check-tags.ps1"
 if ($SkipRoleAssignment) {
   Write-Host ""
   Write-Host "For Infra (one role assignment): give the Function App's managed identity read access to the export container:"

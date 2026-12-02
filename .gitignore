@@ -4,6 +4,4 @@ __pycache__/
 api/local.settings.json
 api/.python_packages/
 *.xlsx
-logicapp/parameters.*.json
-!logicapp/parameters.*.example.json
 dist/

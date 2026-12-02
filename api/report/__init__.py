@@ -1,6 +1,6 @@
 """AI Platform FinOps report: builds the chargeback report for a period as a formatted Excel workbook.
 
 Uses the chargeback engine (package `chargeback`, shared with the dashboard repository) for all calculations.
-Scheduling, recipients and email are handled by the Logic App, not by this code.
+The Function App also schedules the report and emails it through SMTP (endpoints.py, mailer.py).
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"

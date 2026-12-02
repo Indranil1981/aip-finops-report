@@ -1,37 +1,50 @@
 # AI Platform chargeback report (Excel by email): POC package
 
-An Excel chargeback report for the AI Platform, emailed on a schedule or on demand. It shows each use case's cost:
-its direct cost, its model cost through the Foundry project tag, and its share of shared services, split by measured
-usage where Azure gives a signal and by an agreed rule otherwise. Every figure reconciles to the Azure bill.
+An Excel chargeback report for the AI Platform, built and emailed by **one Azure Function App**, on a schedule or on
+demand. It shows each use case's cost: its direct cost, its model cost through the Foundry project tag, and its share
+of shared services, split by measured usage where Azure gives a signal and by an agreed rule otherwise. Every figure
+reconciles to the Azure bill.
 
 **Who does what:** Infra creates, configures and owns every Azure resource. Accenture provides this package (the code,
-the templates, the setup scripts and the test checklist), generates test usage and checks the results.
+the setup script and the test checklist), generates test usage and checks the results.
 
-**Infra starts here: [docs/infra-handover.md](docs/infra-handover.md)**: what to create, why, the names, the settings
-and the permissions, in plain words.
+**Infra starts here: [docs/infra-handover.md](docs/infra-handover.md)**: every resource, name, tag, setting and
+permission, with the reason for each (the same content as the Azure DevOps task).
+
+## What the Function App does
+
+| Function | Started by | What it does |
+|---|---|---|
+| `scheduled_report` | Timer, on the `REPORT_SCHEDULE` setting (UTC) | Builds the report for `REPORT_PERIOD` and emails it |
+| `send_now` | `POST /api/send` (function key) | Builds and emails the report now; optional body `{"period": "2026-11"}` |
+| `report` | `GET /api/report` (function key) | Returns a JSON summary; with `&format=xlsx`, the workbook itself |
+| `health` | `GET /api/health` (no key) | Confirms the app is running |
+
+Email goes through an **SMTP server** (the AWS route, still to be confirmed): see [docs/email.md](docs/email.md).
+Until email is configured, the workbook can always be downloaded from `/api/report?format=xlsx`.
 
 ## What's in this package
 
 | Folder | What it is |
 |---|---|
-| `api/` | The report program: an Azure Function (Python 3.11) that reads the daily cost files and builds the Excel |
-| `api/rules.json` | Chargeback rules: Foundry project to use case, agents, usage mapping, the shared-cost rule |
-| `logicapp/` | The scheduler and email template (Logic App), with example settings files for a monthly and a weekly report |
-| `scripts/` | Optional setup scripts Infra can use: `setup-function.ps1`, `setup-logicapp.ps1`, `check-tags.ps1` (read-only) |
-| `docs/` | Infra handover, test plan and acceptance checks, architecture, production email |
-| `tools/` | `make_package.py` builds the ready-to-publish code package; `make_sample_export.py` makes test data |
-| `tests/` | Automated tests (59) |
+| `api/` | The Function App (Python 3.11): chargeback engine, workbook, email, and the four functions above |
+| `api/rules.json` | Chargeback rules: Foundry project to use case (ACC, and the POC's test use case `tst`), agents, usage mapping, the shared-cost rule |
+| `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
+| `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
+| `tools/` | `make_package.py` builds the code package; `make_sample_export.py` makes test data; demo inputs in `samples/` |
+| `tests/` | Automated tests (88) |
+| `azure-pipelines.yml` | The CI/CD pipeline |
 
 ## Run it locally (no Azure needed)
 
 ```powershell
 python -m pip install xlsxwriter openpyxl          # openpyxl is only needed for the tests
-python -m unittest discover -s tests -v             # 59 tests
+python -m unittest discover -s tests -v             # 88 tests
 python tools/make_sample_export.py --out sample-export --month 2026-11
 cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
 
-Open `aip-chargeback-2026-11.xlsx`. The sample data is made up.
+Open `aip-chargeback-2026-11.xlsx`. The sample data is made up. Nothing here touches Azure or sends email.
 
 To see shared costs split between two use cases by measured usage (sample usage and rules in `tools/samples/`):
 
@@ -41,25 +54,27 @@ cd api; python -m report --exports ../sample2 --period 2026-11 --rules ../tools/
   --usage ../tools/samples/usage-demo.json --out ../measured-2026-11.xlsx; cd ..
 ```
 
-## Build the code package for Infra
+## CI/CD in Azure DevOps
 
-```powershell
-python tools/make_package.py          # writes dist/func-azeu-aip-finops-dev-package.zip
-```
+`azure-pipelines.yml` runs the tests on every pull request (through the build validation policy on `main`), and on
+every merge into `main` builds the package and, after an approval, publishes it to the DEV Function App and checks it
+answers. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
+same package locally (`dist/`).
 
-Infra publishes that zip to the Function App (the handover document gives the command); `setup-function.ps1` also
-does it in one step.
+## Change things without code (Function App settings; full list in docs/email.md)
 
-## Change things without code
-
-| To change | Where (update the Logic App afterwards, or change it in the portal) |
+| To change | Setting |
 |---|---|
-| Who receives it | `recipients` (addresses outside `allowedDomain` are dropped) |
-| When it runs | `recurrence`, for example weekly on Monday at 08:00 |
-| Which month | `period`: `previous-month`, `month-to-date` or `YYYY-MM` |
-| A new report | A new settings file with a different `workflowName` (see the weekly example) |
-| Send from a shared mailbox | `sendMode` = `graph` and `senderMailbox` (see docs/production-email.md) |
-| Run now | Azure portal > the Logic App > Overview > Run |
+| Who receives it | `REPORT_RECIPIENTS` (addresses outside `REPORT_ALLOWED_DOMAINS` are dropped) |
+| When it runs | `REPORT_SCHEDULE` (NCRONTAB, UTC), for example `0 0 7 * * 1` for Mondays at 07:00 |
+| Which month | `REPORT_PERIOD`: `previous-month` or `month-to-date` (use `month-to-date` during the POC) |
+| The mail server | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD` (Key Vault references) |
+| Sender, copies, replies | `REPORT_SENDER`, `REPORT_SENDER_NAME`, `REPORT_CC`, `REPORT_BCC`, `REPORT_REPLY_TO` |
+| Subject and wording | `REPORT_SUBJECT_TEMPLATE`, `REPORT_INTRO`, `REPORT_FOOTER`, `REPORT_MAX_NOTES` |
+| Attachment rules | `REPORT_ATTACH_WORKBOOK`, `REPORT_MAX_ATTACHMENT_MB`, `REPORT_SEND_WHEN_NOT_RECONCILED` |
+| Retries and timeouts | `SMTP_RETRIES`, `SMTP_RETRY_DELAY_SECONDS`, `SMTP_TIMEOUT_SECONDS`, `SMTP_EHLO_NAME` |
+| Pause the schedule | `AzureWebJobs.scheduled_report.Disabled` = `true` |
+| Run now, or test to chosen addresses | `POST /api/send` with the function key; optional body `{"recipients": [...]}` |
 | Chargeback rules | `api/rules.json`, through a pull request |
 
 ## Measured usage for shared resources
@@ -70,18 +85,13 @@ does it in one step.
 | AI Search | Queries per index (operation logs in the workspace) | `USAGE_SEARCH_SERVICES` |
 | Log Analytics | Billable data per source resource | `USAGE_LAW_RESOURCE_NAME` |
 
-Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`. TRC's and
-CAE's containers (`trc-`, `cae-`) belong to ACC, with each agent shown. If collection fails, the report still runs,
-with the agreed rule and a warning.
-
-## Test the Function directly
-
-`https://<function host>/api/report?period=previous-month&format=xlsx&code=<function key>` downloads the workbook.
-Without `format=xlsx` it returns the JSON the Logic App uses.
+Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`:
+`trc-` and `cae-` to ACC (each agent shown), `acc-` to ACC, `tst-` to the test use case. If collection fails, the
+report still runs, with the agreed rule and a warning.
 
 ## Working in the client's VS Code
 
 Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Create a Python 3.11 environment,
 `pip install -r api/requirements.txt openpyxl` (use the client's package feed if the public index is blocked), and run
 the tests from the Testing panel. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
-(subscription IDs, recipients) in files that `.gitignore` excludes, and work through pull requests.
+(subscription IDs, recipients, mail server details) out of the repository, and work through pull requests.

@@ -1,49 +1,51 @@
-"""Azure Functions app (Python v2 model): builds the chargeback Excel report on request.
+"""Azure Functions app (Python v2 model): builds the chargeback Excel report, on a schedule or on request, and emails it.
 
-Called by the Logic App, which owns the schedule, recipients and email. One endpoint:
-  POST /api/report        body {"period": "previous-month" | "month-to-date" | "YYYY-MM"}
-                          returns JSON with the workbook in base64 (for the email attachment) and key figures
-  GET  /api/report?period=2026-11&format=xlsx    returns the workbook itself (for testing in a browser)
-  GET  /api/health        liveness check (no data, no key needed)
+Functions in this one app (the logic is in report/endpoints.py):
+  scheduled_report  timer on the REPORT_SCHEDULE setting (UTC; Flex Consumption runs schedules on UTC), for the
+                    REPORT_PERIOD setting; builds the workbook and emails it through SMTP
+  send_now          POST /api/send   body {"period": "previous-month" | "month-to-date" | "YYYY-MM"} (optional;
+                    default REPORT_PERIOD); builds and emails the workbook now
+  report            GET/POST /api/report?period=...   JSON summary; with &format=xlsx, the workbook itself
+                    (the fallback while email is not configured)
+  health            GET /api/health   liveness check (no data, no key needed)
 
-Access: function key (x-functions-key header or ?code=), kept as a secure parameter in the Logic App.
+Access: send_now and report need the function key (x-functions-key header or ?code=). Email settings: report/mailer.py.
 """
 import json
-import logging
 
 import azure.functions as func
 
-from report import service
-from report.periods import PeriodError
+from report import endpoints
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 
-def _json(body, status=200):
-    return func.HttpResponse(json.dumps(body), status_code=status, mimetype="application/json")
+def _body(req: func.HttpRequest) -> dict:
+    try:
+        return req.get_json() or {}
+    except ValueError:
+        return {}
+
+
+def _http(r: endpoints.Response) -> func.HttpResponse:
+    return func.HttpResponse(r.body, status_code=r.status, mimetype=r.mimetype, headers=r.headers)
+
+
+@app.timer_trigger(schedule="%REPORT_SCHEDULE%", arg_name="timer", run_on_startup=False, use_monitor=True)
+def scheduled_report(timer: func.TimerRequest) -> None:
+    endpoints.scheduled(past_due=timer.past_due)
+
+
+@app.route(route="send", methods=["POST"])
+def send_now(req: func.HttpRequest) -> func.HttpResponse:
+    return _http(endpoints.send(dict(req.params), _body(req)))
 
 
 @app.route(route="report", methods=["GET", "POST"])
 def report(req: func.HttpRequest) -> func.HttpResponse:
-    try:
-        body = req.get_json() or {}
-    except ValueError:
-        body = {}
-    spec = body.get("period") or req.params.get("period") or "previous-month"
-    try:
-        result = service.generate_from_env(spec)
-    except PeriodError as exc:
-        return _json({"error": str(exc)}, 400)
-    except service.NoData as exc:
-        return _json({"error": str(exc)}, 404)
-    logging.info("report built: %s (%d bytes, reconciles=%s, warnings=%d)", result.period, len(result.content),
-                 result.report["reconciles"], len(result.report["warnings"]))
-    if req.params.get("format") == "xlsx":
-        return func.HttpResponse(result.content, mimetype=service.XLSX,
-                                 headers={"Content-Disposition": f'attachment; filename="{result.file_name}"'})
-    return _json(service.to_payload(result))
+    return _http(endpoints.report(dict(req.params), _body(req)))
 
 
 @app.route(route="health", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
 def health(req: func.HttpRequest) -> func.HttpResponse:
-    return _json({"status": "ok"})
+    return func.HttpResponse(json.dumps({"status": "ok"}), mimetype="application/json")
