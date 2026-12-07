@@ -10,7 +10,7 @@ devops/pipelines/
 │   ├── deploy-finops-dev.yml   release pipeline: tests, package, publish to DEV (on merge into main)
 │   └── test-finops.yml         pull request validation: runs the tests
 ├── templates/
-│   ├── test-template.yml       stage: run the automated tests
+│   ├── test-template.yml       stage: run the automated tests (Microsoft-hosted ubuntu-latest)
 │   ├── build-template.yml      stage: build the Function App's code package
 │   └── deployment-template.yml stage: publish to the Function App after approval, then check it answers
 └── scripts/
@@ -26,14 +26,20 @@ devops/pipelines/
 
 ## How it fits Infineum's network
 
-- **Self-hosted agents inside the network.** All stages run on `POOL-AIP-DEV` (`DEV_ACA_POOL`), the virtual machine
-  pool the AI Platform's other pipelines use. The Function App rejects public traffic (public network access
+- **Which agents run what.** The tests run on a Microsoft-hosted agent (`ubuntu-latest`): they need no access to
+  private resources. The build and release stages run on `POOL-AIP-DEV` (`DEV_ACA_POOL`), the self-hosted virtual
+  machine pool the AI Platform's other pipelines use. The Function App rejects public traffic (public network access
   disabled), so Microsoft-hosted agents could neither publish to it nor reach its health check. The pool's machines
   are switched off after 30 minutes idle, so a first job may wait a few minutes for one.
-- **The Zscaler certificate.** The company proxy inspects secure connections. Each stage downloads
-  `zscaler-certificate.pem` from Pipelines > Library > Secure files, and builds a trust bundle: the public roots
-  (pip's own list, or the system's) plus the Zscaler certificate. It points `PIP_CERT`, `REQUESTS_CA_BUNDLE` and
-  `SSL_CERT_FILE` at that bundle, so pip, the Azure CLI and the health check trust the proxy.
+- **The company proxy (Zscaler).** The self-hosted pool's machines already trust it, as for the platform's other
+  Function App pipelines, so pip and the Azure CLI need no extra certificate set-up. (The certificate secure file is
+  only needed inside Docker builds, which this pipeline doesn't use.)
+- **Packages that match Azure.** The build stage uses the pool machine's own Python, but downloads ready-built
+  packages for the Function App's Python version (`PYTHON_VERSION`, 3.11) on Linux, so they match Azure whatever
+  Python the machine has.
+- **Publishing as the platform does.** The release stage publishes with Azure Functions Core Tools
+  (`func azure functionapp publish --python --no-build`), as the platform's Function App pipelines do, and falls back
+  to the Azure CLI's zip upload on an agent without Core Tools.
 - **No variable group.** The values (pool, service connection, names) are in `finops-config.yml`, as in the
   platform's other pipelines. None are secrets.
 
@@ -42,8 +48,7 @@ devops/pipelines/
 | Item | Setting |
 |---|---|
 | Service connection | `SP-AZ-AIP-ACC-DEV` with **Website Contributor** on `func-azeu-aip-finops-dev` added, or a FinOps-only service connection (to decide). If another name is chosen, change `DEV_ADO_SERVICE_CONNECTION` in `finops-config.yml` |
-| Agent pool | `POOL-AIP-DEV`, authorised for the two FinOps pipelines (the first run may ask for permission) |
-| Secure file | `zscaler-certificate.pem`, authorised for the two FinOps pipelines (the first run may ask for permission) |
+| Agent pool | `POOL-AIP-DEV`, authorised for the release pipeline (the first run may ask for permission) |
 | Environment | `DEV` (existing), with its approval check, authorised for `deploy-finops-dev.yml` |
 | Pipelines | Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file: `/devops/pipelines/finops/deploy-finops-dev.yml`; again for `/devops/pipelines/finops/test-finops.yml` |
 | Branch policy | Repos > Branches > `main` > Branch policies > Build validation: the `test-finops.yml` pipeline, required |
@@ -53,8 +58,10 @@ devops/pipelines/
 - The Release stage's last step prints **"Function App answers"**.
 - If the health check reports that the address can't be reached, the pool has no private route to the Function App:
   Infra checks the Function App's inbound private endpoint, and the pool's network.
-- If `pip install` fails with a certificate error, the Zscaler step didn't take effect: check the secure file's name
-  in `finops-config.yml`, and that the pipeline is authorised to use it.
+- If the build's `pip install` fails with a certificate error, the pool's machine doesn't trust the proxy: check with
+  the platform team how their pool is set up.
+- If the build reports that no matching package was found, a package has no ready-built version for Python 3.11 on
+  Linux: check `api/requirements.txt`.
 
 ## Build the package locally
 

@@ -1,0 +1,5 @@
+# Test-only packages: used by the automated tests, never shipped with the Function App
+# (the app's own packages are in api/requirements.txt). Install both for the tests:
+#   pip install -r api/requirements.txt -r requirements-dev.txt
+openpyxl>=3.1,<4    # the tests open the generated Excel workbooks
+PyYAML>=6,<7        # the tests check the pipeline files in devops/pipelines

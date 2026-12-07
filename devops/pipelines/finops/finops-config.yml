@@ -2,16 +2,12 @@ variables:
   # Python version used to test and package the code. Must match the Function App's runtime (3.11).
   PYTHON_VERSION: '3.11'
 
-  # "zscaler-certificate.pem" is the name of the file uploaded in the "Secure files" of DevOps Library.
-  # The company proxy (Zscaler) inspects secure connections, so pip and the Azure CLI must trust it.
-  ZSCALER_SECURE_FILE: zscaler-certificate.pem
-
 
   ### DEV environment
 
-  # Self-hosted agent pool of virtual machines used to run the devops pipeline.
-  # The Function App is network-restricted (public network access disabled): this pool must have
-  # private network access to it, and the ZScaler SSL certificate issue must be overcome.
+  # Self-hosted agent pool of virtual machines used by the build and release stages (the tests run on ubuntu-latest).
+  # The Function App is network-restricted (public network access disabled): this pool has private network access
+  # to it, and its machines already trust the company proxy (Zscaler), as for the platform's other Function Apps.
   # The pool is deallocated after 30 minutes of inactivity: a first job may wait a few minutes for a machine.
   DEV_ACA_POOL: POOL-AIP-DEV
 

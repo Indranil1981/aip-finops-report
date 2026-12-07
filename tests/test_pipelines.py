@@ -48,15 +48,40 @@ class PipelineFiles(unittest.TestCase):
         self.assertEqual(config["DEV_ACA_POOL"], "POOL-AIP-DEV")
         self.assertEqual(config["PYTHON_VERSION"], "3.11")
 
-    def test_self_hosted_pool_and_no_variable_group(self):
-        for path in PIPES.rglob("*.yml"):
-            text = path.read_text()
-            self.assertNotIn("vmImage", text, path.name)
-            self.assertNotRegex(text, r"(?m)^\s*-\s*group:", path.name)
-        for name in ("test-template.yml", "build-template.yml", "deployment-template.yml"):
+    def test_pools_tests_on_microsoft_hosted_build_and_release_self_hosted(self):
+        test = (PIPES / "templates" / "test-template.yml").read_text()
+        self.assertIn("vmImage: ubuntu-latest", test)              # tests need no private access
+        self.assertNotIn("DownloadSecureFile@1", test)              # so no Zscaler step there
+        for name in ("build-template.yml", "deployment-template.yml"):
             text = (PIPES / "templates" / name).read_text()
             self.assertIn("name: ${{ parameters.ACA_POOL }}", text, name)
-            self.assertIn("DownloadSecureFile@1", text, name)
+            self.assertNotIn("vmImage", text, name)
+            self.assertNotIn("DownloadSecureFile", text, name)   # the pool's machines already trust the proxy
+
+    def test_build_targets_the_function_apps_python_and_release_uses_func_publish(self):
+        build = (PIPES / "templates" / "build-template.yml").read_text()
+        for flag in ("--python-version ${{ parameters.PYTHON_VERSION }}", "--implementation cp",
+                     "--platform manylinux2014_x86_64", "--only-binary=:all:"):
+            self.assertIn(flag, build)                               # packages match Azure, whatever the agent's Python
+        self.assertNotIn("UsePythonVersion", build)
+        release = (PIPES / "templates" / "deployment-template.yml").read_text()
+        self.assertIn("func azure functionapp publish ${{ parameters.FUNCTION_APP_NAME }} --python --no-build", release)
+        self.assertIn("az functionapp deployment source config-zip", release)   # fallback without Core Tools
+        self.assertIn("scripts/check-deployment.sh", release)
+        for path in PIPES.rglob("*.yml"):
+            self.assertNotRegex(path.read_text(), r"(?m)^\s*-\s*group:", path.name)
+
+    def test_packages_come_only_from_requirements_files(self):
+        self.assertTrue((ROOT / "requirements-dev.txt").is_file())
+        for path in PIPES.rglob("*.yml"):
+            for line in path.read_text().splitlines():
+                cmd = line.strip()
+                if cmd.startswith("pip install") and "--upgrade pip" not in cmd:
+                    extra = [w for w in cmd.split()[2:] if not w.startswith("-") and not w.endswith(".txt")
+                             and not w.startswith('"') and "=" not in w]
+                    self.assertEqual(extra, [], f"{path.name}: package installed outside a requirements file: {cmd}")
+        test = (PIPES / "templates" / "test-template.yml").read_text()
+        self.assertIn("-r api/requirements.txt -r requirements-dev.txt", test)
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")

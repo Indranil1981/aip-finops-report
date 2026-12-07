@@ -32,14 +32,14 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 | `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
 | `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
 | `tools/` | `make_package.py` builds the code package; `make_sample_export.py` makes test data; demo inputs in `samples/` |
-| `tests/` | Automated tests (97) |
+| `tests/` | Automated tests (unit tests, the full chain on sample data, the pipeline files) |
 | `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, DEV release, pull request tests), `templates/` (test, build, release stages), `scripts/` (health check) |
 
 ## Run it locally (no Azure needed)
 
 ```powershell
-python -m pip install xlsxwriter openpyxl          # openpyxl is only needed for the tests
-python -m unittest discover -s tests -v             # 90 tests
+python -m pip install -r api/requirements.txt -r requirements-dev.txt   # app and test-only packages
+python -m unittest discover -s tests -v             # the full test suite
 python tools/make_sample_export.py --out sample-export --month 2026-11
 cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
@@ -58,8 +58,10 @@ cd api; python -m report --exports ../sample2 --period 2026-11 --rules ../tools/
 
 `devops/pipelines/finops/test-finops.yml` runs the tests on every pull request (through the build validation policy on
 `main`). `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: tests, builds the package and,
-after the DEV environment's approval, publishes it to the DEV Function App and checks it answers. Both run on the
-self-hosted pool inside the network (`POOL-AIP-DEV`) and trust the Zscaler certificate; settings are in
+after the DEV environment's approval, publishes it to the DEV Function App and checks it answers. The tests run on a
+Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
+(`POOL-AIP-DEV`), whose machines already trust the company proxy, and publish with Azure Functions Core Tools as the
+platform's other Function App pipelines do; settings are in
 `devops/pipelines/finops/finops-config.yml`. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
 same package locally (`dist/`).
 
@@ -102,6 +104,6 @@ If collection fails, the report still runs, with the agreed rule and a warning.
 ## Working in the client's VS Code
 
 Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Create a Python 3.11 environment,
-`pip install -r api/requirements.txt openpyxl` (use the client's package feed if the public index is blocked), and run
+`pip install -r api/requirements.txt -r requirements-dev.txt` (use the client's package feed if the public index is blocked), and run
 the tests from the Testing panel. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
 (subscription IDs, recipients, mail server details) out of the repository, and work through pull requests.

@@ -209,7 +209,6 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | Item | Setting | Why |
 |---|---|---|
 | Agent pool | `POOL-AIP-DEV` (self-hosted, inside the network), as the AI Platform's other pipelines | The Function App rejects public traffic, so only in-network agents can publish to it |
-| Secure file | `zscaler-certificate.pem` in Pipelines > Library > Secure files (already there), authorised for the FinOps pipelines | The pipelines trust the company proxy's certificate |
 | Service connection | `SP-AZ-AIP-ACC-DEV` with **Website Contributor** on `func-azeu-aip-finops-dev` added, or a FinOps-only connection (to decide) | The pipeline publishes the code, with no stored secret |
 | Environment | `DEV` (existing), with its approval check | Nothing reaches DEV without approval |
 | Pipelines | `devops/pipelines/finops/deploy-finops-dev.yml` (release) and `devops/pipelines/finops/test-finops.yml` (pull request tests) | Settings are in `devops/pipelines/finops/finops-config.yml`; no variable group needed |

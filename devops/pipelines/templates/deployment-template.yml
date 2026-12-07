@@ -1,13 +1,14 @@
 # Stage template: after the environment's approval, publish the code package to the Function App and check it answers.
-# Runs only on the main branch. "deployment:" and "deploy:" are fixed Azure Pipelines keywords for an approval-gated job.
+# Runs only on the main branch, on the self-hosted pool (the Function App only accepts private traffic). Publishing
+# follows the platform's Function App pipelines: Azure Functions Core Tools, "func azure functionapp publish
+# --no-build", with the Azure CLI's zip upload as a fallback where Core Tools isn't installed.
+# "deployment:" and "deploy:" are fixed Azure Pipelines keywords for an approval-gated job.
 parameters:
   - name: DEPLOYMENT_ENVIRONMENT
     type: string
   - name: ACA_POOL
     type: string
   - name: ADO_SERVICE_CONNECTION
-    type: string
-  - name: ZSCALER_SECURE_FILE
     type: string
   - name: RESOURCE_GROUP
     type: string
@@ -16,7 +17,7 @@ parameters:
 
 stages:
   - stage: Release
-    displayName: Release to ${{ parameters.DEPLOYMENT_ENVIRONMENT }}
+    displayName: Release to the Function App
     dependsOn: Build
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
@@ -34,30 +35,24 @@ stages:
                 - download: current
                   artifact: drop
 
-                - task: DownloadSecureFile@1
-                  name: zscaler
-                  displayName: Get the Zscaler root certificate
-                  inputs:
-                    secureFile: ${{ parameters.ZSCALER_SECURE_FILE }}
-
-                - script: |
-                    set -e
-                    bundle="$(Agent.TempDirectory)/ca-bundle.pem"
-                    if [ -f /etc/ssl/certs/ca-certificates.crt ]; then cat /etc/ssl/certs/ca-certificates.crt > "$bundle"; else : > "$bundle"; fi
-                    cat "$(zscaler.secureFilePath)" >> "$bundle"
-                    echo "##vso[task.setvariable variable=REQUESTS_CA_BUNDLE]$bundle"
-                    echo "##vso[task.setvariable variable=SSL_CERT_FILE]$bundle"
-                    echo "##vso[task.setvariable variable=CA_BUNDLE]$bundle"
-                  displayName: Trust the Zscaler certificate (system roots plus Zscaler)
-
-                - task: AzureFunctionApp@2
-                  displayName: Publish the code to the Function App
+                - task: AzureCLI@2
+                  displayName: Publish with func publish --no-build
                   inputs:
                     azureSubscription: ${{ parameters.ADO_SERVICE_CONNECTION }}
-                    appType: functionAppLinux
-                    isFlexConsumption: true
-                    appName: ${{ parameters.FUNCTION_APP_NAME }}
-                    package: $(Pipeline.Workspace)/drop/func-package.zip
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -e
+                      mkdir -p "$(Agent.TempDirectory)/app"
+                      unzip -q -o "$(Pipeline.Workspace)/drop/func-package.zip" -d "$(Agent.TempDirectory)/app"
+                      cd "$(Agent.TempDirectory)/app"
+                      if command -v func >/dev/null 2>&1; then
+                        func azure functionapp publish ${{ parameters.FUNCTION_APP_NAME }} --python --no-build
+                      else
+                        echo "Azure Functions Core Tools not found on this agent: using the Azure CLI's zip upload instead"
+                        az functionapp deployment source config-zip -g ${{ parameters.RESOURCE_GROUP }} \
+                          -n ${{ parameters.FUNCTION_APP_NAME }} --src "$(Pipeline.Workspace)/drop/func-package.zip"
+                      fi
 
                 - task: AzureCLI@2
                   displayName: Check the Function App answers (through the private network)
@@ -66,4 +61,4 @@ stages:
                     scriptType: bash
                     scriptLocation: scriptPath
                     scriptPath: devops/pipelines/scripts/check-deployment.sh
-                    arguments: ${{ parameters.RESOURCE_GROUP }} ${{ parameters.FUNCTION_APP_NAME }} $(CA_BUNDLE)
+                    arguments: ${{ parameters.RESOURCE_GROUP }} ${{ parameters.FUNCTION_APP_NAME }}

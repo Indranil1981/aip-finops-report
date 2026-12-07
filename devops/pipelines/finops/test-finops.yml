@@ -9,6 +9,4 @@ variables:
 stages:
   - template: ../templates/test-template.yml
     parameters:
-      ACA_POOL: $(DEV_ACA_POOL)
       PYTHON_VERSION: $(PYTHON_VERSION)
-      ZSCALER_SECURE_FILE: $(ZSCALER_SECURE_FILE)

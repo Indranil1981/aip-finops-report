@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the FinOps report's Function App answers its health check after a release.
-# Usage: check-deployment.sh <resource group> <function app name> [CA bundle with the Zscaler certificate]
+# Usage: check-deployment.sh <resource group> <function app name> [optional CA bundle file]
 # Runs on the self-hosted pool, which reaches the Function App through the private network.
 set -euo pipefail
 
