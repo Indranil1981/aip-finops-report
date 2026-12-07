@@ -38,7 +38,7 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 ## Run it locally (no Azure needed)
 
 ```powershell
-python -m pip install -r api/requirements.txt -r requirements-dev.txt   # app and test-only packages
+python -m pip install -r api/requirements.txt -r devops/requirements-dev.txt   # app and test-only packages
 python -m unittest discover -s tests -v             # the full test suite
 python tools/make_sample_export.py --out sample-export --month 2026-11
 cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
@@ -104,6 +104,6 @@ If collection fails, the report still runs, with the agreed rule and a warning.
 ## Working in the client's VS Code
 
 Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Create a Python 3.11 environment,
-`pip install -r api/requirements.txt -r requirements-dev.txt` (use the client's package feed if the public index is blocked), and run
+`pip install -r api/requirements.txt -r devops/requirements-dev.txt` (use the client's package feed if the public index is blocked), and run
 the tests from the Testing panel. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
 (subscription IDs, recipients, mail server details) out of the repository, and work through pull requests.

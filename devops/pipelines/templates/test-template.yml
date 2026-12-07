@@ -1,7 +1,7 @@
 # Stage template: run the FinOps report's automated tests.
 # Runs on a Microsoft-hosted agent (ubuntu-latest): the tests need no access to private resources,
 # so they don't use the self-hosted pool. Packages come only from the two
-# requirements files: api/requirements.txt (the app) and requirements-dev.txt (test-only).
+# requirements files: api/requirements.txt (the app) and devops/requirements-dev.txt (test-only).
 parameters:
   - name: PYTHON_VERSION
     type: string
@@ -22,7 +22,7 @@ stages:
 
           - script: |
               python -m pip install --upgrade pip
-              pip install -r api/requirements.txt -r requirements-dev.txt
+              pip install -r api/requirements.txt -r devops/requirements-dev.txt
             displayName: Install packages (app and test requirements)
 
           - script: python -m unittest discover -s tests -v

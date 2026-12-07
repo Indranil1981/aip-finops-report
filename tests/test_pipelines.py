@@ -71,8 +71,18 @@ class PipelineFiles(unittest.TestCase):
         for path in PIPES.rglob("*.yml"):
             self.assertNotRegex(path.read_text(), r"(?m)^\s*-\s*group:", path.name)
 
+    def test_release_triggers_on_main_for_any_code_change(self):
+        trig = self.load(PIPES / "finops" / "deploy-finops-dev.yml")["trigger"]
+        self.assertEqual(trig["branches"]["include"], ["main"])
+        paths = trig["paths"]["include"]
+        for folder in ("api", "tests", "tools", "devops"):
+            self.assertIn(folder, paths)                       # a plain folder covers its sub-folders
+        self.assertFalse(any("*" in p for p in paths), paths)   # "api/*" would miss api/chargeback/...
+        self.assertEqual(self.load(PIPES / "finops" / "test-finops.yml")["trigger"], "none")   # PRs: branch policy
+
     def test_packages_come_only_from_requirements_files(self):
-        self.assertTrue((ROOT / "requirements-dev.txt").is_file())
+        self.assertTrue((ROOT / "devops" / "requirements-dev.txt").is_file())    # pipeline-only file lives under devops/
+        self.assertFalse((ROOT / "requirements-dev.txt").exists())
         for path in PIPES.rglob("*.yml"):
             for line in path.read_text().splitlines():
                 cmd = line.strip()
@@ -81,7 +91,7 @@ class PipelineFiles(unittest.TestCase):
                              and not w.startswith('"') and "=" not in w]
                     self.assertEqual(extra, [], f"{path.name}: package installed outside a requirements file: {cmd}")
         test = (PIPES / "templates" / "test-template.yml").read_text()
-        self.assertIn("-r api/requirements.txt -r requirements-dev.txt", test)
+        self.assertIn("-r api/requirements.txt -r devops/requirements-dev.txt", test)
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")

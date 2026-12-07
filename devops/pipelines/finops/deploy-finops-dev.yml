@@ -5,11 +5,11 @@ trigger:
     include:
       - main
   paths:
-    include:
-      - 'api/*'
-      - 'tests/*'
-      - 'tools/*'
-      - 'devops/*'
+    include:            # plain folder names cover everything inside them, sub-folders included
+      - api
+      - tests
+      - tools
+      - devops
 
 variables:
   - template: finops-config.yml
