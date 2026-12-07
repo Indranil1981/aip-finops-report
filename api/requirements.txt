@@ -1,10 +1,15 @@
+# The Function App's runtime packages: packaged with the app and installed by both the test and build stages.
+# Versions are pinned so both stages use the same ones, and to versions old enough for the company proxy, which
+# blocks package versions published in roughly the last two weeks (xlsxwriter 3.3.5 was refused for that reason).
+
 # Azure Functions Python worker and Azure SDKs (managed identity access to the export)
-azure-functions>=1.20,<2
-azure-identity>=1.17,<2
-azure-storage-blob>=12.20,<13
-# Measured usage from Azure Monitor (metrics and logs)
-azure-monitor-query>=1.4,<3
-# Excel workbook
-xlsxwriter>=3.2,<4
-# Parquet export support
-pyarrow>=16,<22
+azure-functions==1.26.0
+azure-identity==1.27.1
+azure-storage-blob==12.31.1
+# Measured usage from Azure Monitor. Must stay below 2.0: version 2.0.0 removed MetricsQueryClient,
+# which the report uses for Cosmos DB request units (tests/test_usage.py checks this in the pipeline).
+azure-monitor-query>=1.4,<2
+# Excel workbook (the version the tests are run with)
+xlsxwriter==3.2.9
+# Parquet export support (only used if the cost export writes Parquet files)
+pyarrow==21.0.0

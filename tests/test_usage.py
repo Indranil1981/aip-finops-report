@@ -39,3 +39,17 @@ class Collect(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RealAzureMonitorLibrary(unittest.TestCase):
+    """Runs where the real azure-monitor-query is installed (the pipeline's test stage), not on a bare laptop."""
+
+    def test_both_clients_the_report_uses_exist(self):
+        try:
+            import azure.monitor.query as amq
+        except ImportError:
+            self.skipTest("azure-monitor-query not installed")
+        # version 2.0.0 removed MetricsQueryClient; the report needs it for Cosmos DB request units
+        self.assertTrue(hasattr(amq, "LogsQueryClient"), "LogsQueryClient missing from azure-monitor-query")
+        self.assertTrue(hasattr(amq, "MetricsQueryClient"),
+                        "MetricsQueryClient missing: keep azure-monitor-query below 2.0 in api/requirements.txt")
