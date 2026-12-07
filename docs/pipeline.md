@@ -1,47 +1,61 @@
-# CI/CD in Azure DevOps
+# CI/CD pipelines (Azure DevOps)
 
-The pipeline (`azure-pipelines.yml`) tests, packages and publishes the report automatically. Infra creates the Azure
-resources first (`infra-handover.md`); the pipeline then keeps the code in them up to date.
+The pipelines follow the AI Platform's pipeline structure (as in `aip-acc-tender-response`): settings in a config
+file, one pipeline per purpose, shared stage templates, and scripts.
+
+```
+devops/pipelines/
+├── finops/
+│   ├── finops-config.yml       settings (agent pool, service connection, names); none are secrets
+│   ├── deploy-finops-dev.yml   release pipeline: tests, package, publish to DEV (on merge into main)
+│   └── test-finops.yml         pull request validation: runs the tests
+├── templates/
+│   ├── test-template.yml       stage: run the automated tests
+│   ├── build-template.yml      stage: build the Function App's code package
+│   └── deployment-template.yml stage: publish to the Function App after approval, then check it answers
+└── scripts/
+    └── check-deployment.sh     the health check after a release
+```
 
 ## What runs, and when
 
-| When | What happens |
-|---|---|
-| A pull request into `main` | **Test and package**: the 88 tests run on Python 3.11 and the code package is built. This needs the build validation policy (step 5): on Azure Repos, pull-request runs come from the branch policy, not from the YAML file. A failing test then blocks the merge |
-| A merge into `main` | The same, then **Release to DEV**: after an approval on the `aip-finops-dev` environment, the code is published to `func-azeu-aip-finops-dev` and the pipeline checks it answers (`/api/health`) |
-
-
-## One-time set-up (Infra)
-
-1. **Service connection** (Project settings > Service connections > New > Azure Resource Manager > Workload identity
-   federation): scope `RG-AZEU-AIP-FINOPS-DEV`, role Contributor on that group only. Why: the pipeline publishes the code
-   to the Function App, and nothing outside the FinOps group. No secret is stored.
-2. **Environment** (Pipelines > Environments > New): name `aip-finops-dev`, with an approval check by Infra or Alex.
-   Why: nothing reaches DEV without a person approving it.
-3. **Variable group** (Pipelines > Library > + Variable group): name `aip-finops-dev`, with:
-
-| Variable | Value | Why |
+| When | Pipeline | Stages |
 |---|---|---|
-| `serviceConnection` | The service connection's name | How the pipeline signs in to Azure |
-| `subscriptionId` | DT AI Platform subscription ID | Where the resources are |
-| `resourceGroup` | `RG-AZEU-AIP-FINOPS-DEV` | The FinOps group |
-| `location` | `westeurope` | The region |
-| `functionAppName` | `func-azeu-aip-finops-dev` | Where the code is published |
+| A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Test |
+| A merge into `main` | `deploy-finops-dev.yml` | Test, Build, then Release: after the `DEV` environment's approval, publish the package to `func-azeu-aip-finops-dev` and check `GET /api/health` |
 
-   Allow the pipeline to use the group when asked on the first run.
-4. **Pipeline** (Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file >
-   `/azure-pipelines.yml`), then run it once.
-5. **Build validation on `main` (needed for pull-request runs):** Repos > Branches > `main` > Branch policies > Build
-   validation > + > this pipeline, trigger Automatic, policy Required. Why: Azure Repos ignores the YAML file's pull
-   request triggers; this policy is what runs the tests on every pull request and blocks a failing one.
+## How it fits Infineum's network
 
-## Settings the pipeline doesn't touch
+- **Self-hosted agents inside the network.** All stages run on `POOL-AIP-DEV` (`DEV_ACA_POOL`), the virtual machine
+  pool the AI Platform's other pipelines use. The Function App rejects public traffic (public network access
+  disabled), so Microsoft-hosted agents could neither publish to it nor reach its health check. The pool's machines
+  are switched off after 30 minutes idle, so a first job may wait a few minutes for one.
+- **The Zscaler certificate.** The company proxy inspects secure connections. Each stage downloads
+  `zscaler-certificate.pem` from Pipelines > Library > Secure files, and builds a trust bundle: the public roots
+  (pip's own list, or the system's) plus the Zscaler certificate. It points `PIP_CERT`, `REQUESTS_CA_BUNDLE` and
+  `SSL_CERT_FILE` at that bundle, so pip, the Azure CLI and the health check trust the proxy.
+- **No variable group.** The values (pool, service connection, names) are in `finops-config.yml`, as in the
+  platform's other pipelines. None are secrets.
 
-The report's schedule, recipients and mail server are Function App settings (`REPORT_*`, `SMTP_*`), set by Infra in
-the portal. The pipeline publishes only the code, so changing who receives the report or when it runs needs no
-pipeline run and no release.
+## One-time set-up (Infra or a project administrator)
 
-## Later environments
+| Item | Setting |
+|---|---|
+| Service connection | `SP-AZ-AIP-ACC-DEV` with **Website Contributor** on `func-azeu-aip-finops-dev` added, or a FinOps-only service connection (to decide). If another name is chosen, change `DEV_ADO_SERVICE_CONNECTION` in `finops-config.yml` |
+| Agent pool | `POOL-AIP-DEV`, authorised for the two FinOps pipelines (the first run may ask for permission) |
+| Secure file | `zscaler-certificate.pem`, authorised for the two FinOps pipelines (the first run may ask for permission) |
+| Environment | `DEV` (existing), with its approval check, authorised for `deploy-finops-dev.yml` |
+| Pipelines | Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file: `/devops/pipelines/finops/deploy-finops-dev.yml`; again for `/devops/pipelines/finops/test-finops.yml` |
+| Branch policy | Repos > Branches > `main` > Branch policies > Build validation: the `test-finops.yml` pipeline, required |
 
-PREPROD and PROD follow the same pattern: copy the `DEV` stage, and give each its own service connection, environment
-(with approval) and variable group, pointing at that environment's subscription and resources.
+## Checks after the first run
+
+- The Release stage's last step prints **"Function App answers"**.
+- If the health check reports that the address can't be reached, the pool has no private route to the Function App:
+  Infra checks the Function App's inbound private endpoint, and the pool's network.
+- If `pip install` fails with a certificate error, the Zscaler step didn't take effect: check the secure file's name
+  in `finops-config.yml`, and that the pipeline is authorised to use it.
+
+## Build the package locally
+
+`python tools/make_package.py` builds the same code package into `dist/`.

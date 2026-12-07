@@ -1,0 +1,39 @@
+# Release pipeline for the FinOps report in DEV: on each merge into main, run the tests, build the code package,
+# and (after the DEV environment's approval) publish it to the Function App and check it answers.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - 'api/*'
+      - 'tests/*'
+      - 'tools/*'
+      - 'devops/*'
+
+variables:
+  - template: finops-config.yml
+  - name: System.Debug
+    value: "false" # true for debugging
+
+stages:
+  - template: ../templates/test-template.yml
+    parameters:
+      ACA_POOL: $(DEV_ACA_POOL)
+      PYTHON_VERSION: $(PYTHON_VERSION)
+      ZSCALER_SECURE_FILE: $(ZSCALER_SECURE_FILE)
+
+  - template: ../templates/build-template.yml
+    parameters:
+      ACA_POOL: $(DEV_ACA_POOL)
+      PYTHON_VERSION: $(PYTHON_VERSION)
+      ZSCALER_SECURE_FILE: $(ZSCALER_SECURE_FILE)
+
+  - template: ../templates/deployment-template.yml
+    parameters:
+      DEPLOYMENT_ENVIRONMENT: $(DEV_DEPLOYMENT_ENVIRONMENT)
+      ACA_POOL: $(DEV_ACA_POOL)
+      ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)
+      ZSCALER_SECURE_FILE: $(ZSCALER_SECURE_FILE)
+      RESOURCE_GROUP: $(DEV_RESOURCE_GROUP)
+      FUNCTION_APP_NAME: $(DEV_FUNCTION_APP_NAME)

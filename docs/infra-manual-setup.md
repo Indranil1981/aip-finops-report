@@ -1,5 +1,7 @@
 # Manual setup in the Azure portal: step by step
 
+> **Source of truth:** Azure DevOps task **636**, *Create and tag the DEV resources for the shared-Foundry FinOps POC*. If this page and the task differ, the task wins. One correction to the task: it gives both FinOps storage accounts the name `azeuaipfinopsdev`; storage names are globally unique, so the Function App's storage is `azeuaipfinopsfuncdev` here.
+
 For Infra, creating the FinOps report's resources by hand in the portal. The order matters: some steps need
 something from an earlier one. Every resource gets the FinOps group's tags from the Infra task, plus
 `sharedresource = false`. Region: West Europe. Subscription: DT AI Platform.
@@ -58,30 +60,30 @@ Needs an Enterprise Agreement or Microsoft Customer Agreement.
 
 ## Part 2: cost data
 
-**Step 3. Storage account `stazeuaipfinopsdev`**
+**Step 3. Storage account `azeuaipfinopsdev`**
 Portal > Storage accounts > Create. Standard performance; locally redundant (LRS). Advanced tab: anonymous access off.
 Then Data storage > Containers > + Container: `exports` (private).
 *Why:* keeps the daily cost files the report reads.
 
 **Step 4. Cost Management export `aip-focus-daily`**
 Portal > Cost Management (scope: DT AI Platform subscription) > Exports > Create. Choose **Cost and usage (FOCUS)**,
-**daily export of month-to-date costs**. Destination: `stazeuaipfinopsdev`, container `exports`, directory
+**daily export of month-to-date costs**. Destination: `azeuaipfinopsdev`, container `exports`, directory
 `aip/focus-daily`. Format: Parquet (or CSV). Name: `aip-focus-daily`.
 *Why:* the report's input: each day's costs so far this month, with their tags. The first files arrive within a day.
 
 ## Part 3: the report builder
 
-**Step 5. Storage account `stazeuaipfinopsfuncdev`**
+**Step 5. Storage account `azeuaipfinopsfuncdev`**
 As step 3 (Standard, LRS), no container needed.
 *Why:* the Function App needs its own storage to run.
 
-**Step 6. Application Insights `appi-azeu-aip-finops-dev`**
+**Step 6. Application Insights `ai-azeu-aip-finops-dev`**
 Portal > Application Insights > Create. Workspace-based, on `LAW-AZEU-AIP-SHD-DEV`.
 *Why:* a log of every report run, to find problems.
 
 **Step 7. Function App `func-azeu-aip-finops-dev`**
-Portal > Function App > Create > **Flex Consumption**. Runtime: Python 3.11. Storage: `stazeuaipfinopsfuncdev`.
-Monitoring: `appi-azeu-aip-finops-dev`. Its plan is created with it.
+Portal > Function App > Create > **Flex Consumption**. Runtime: Python 3.11. Storage: `azeuaipfinopsfuncdev`.
+Monitoring: `ai-azeu-aip-finops-dev`. Its plan is created with it.
 Then: Settings > Identity > System assigned > **On**.
 *Why:* builds the Excel from the cost files; its own Azure login (managed identity) means no stored password.
 
@@ -90,7 +92,7 @@ Function App > Settings > Environment variables > App settings > + Add each:
 
 | Setting | Value |
 |---|---|
-| `EXPORTS_ACCOUNT_URL` | `https://stazeuaipfinopsdev.blob.core.windows.net` |
+| `EXPORTS_ACCOUNT_URL` | `https://azeuaipfinopsdev.blob.core.windows.net` |
 | `EXPORTS_CONTAINER` | `exports` |
 | `EXPORTS_PREFIX` | `aip/focus-daily` |
 | `AIP_SUBSCRIPTION_IDS` | DT AI Platform subscription ID |
@@ -107,7 +109,7 @@ In each place: Access control (IAM) > Add role assignment > role > Members: mana
 
 | Role | Where | Why |
 |---|---|---|
-| Storage Blob Data Reader | Container `exports` in `stazeuaipfinopsdev` | Read the cost files |
+| Storage Blob Data Reader | Container `exports` in `azeuaipfinopsdev` | Read the cost files |
 | Monitoring Reader | `RG-AZEU-AIP-SHD-DEV` | Read Cosmos DB usage per container |
 | Log Analytics Reader | `LAW-AZEU-AIP-SHD-DEV` | Read AI Search and log usage |
 
@@ -153,7 +155,7 @@ Function App > Settings > Environment variables > App settings > + Add each:
 **Step 14. The failure alert**
 1. Portal > Monitor > Alerts > Action groups > Create: name `ag-azeu-aip-finops-dev`, in `RG-AZEU-AIP-FINOPS-DEV`;
    notification: email to the report owner.
-2. Application Insights `appi-azeu-aip-finops-dev` > Alerts > Create > Alert rule > Custom log search, with:
+2. Application Insights `ai-azeu-aip-finops-dev` > Alerts > Create > Alert rule > Custom log search, with:
 
 ```kusto
 requests

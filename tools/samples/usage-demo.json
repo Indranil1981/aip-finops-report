@@ -17,8 +17,8 @@
   "LAW-AZEU-AIP-SHD-DEV": {
     "signal": "Log Analytics billable data per source resource",
     "units": {
-      "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-ACC-DEV/providers/Microsoft.App/containerApps/ca-azeu-aip-acc-trc-agent-dev": 3000000000.0,
-      "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-ACC-DEV/providers/Microsoft.App/containerApps/ca-azeu-aip-acc-cae-agent-dev": 2000000000.0,
+      "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-ACC-DEV/providers/Microsoft.App/containerApps/ca-azeu-aip-acc-trc-agt-dev": 3000000000.0,
+      "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-ACC-DEV/providers/Microsoft.App/containerApps/ca-azeu-aip-acc-cae-agt-dev": 2000000000.0,
       "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-UC2-DEV/providers/Microsoft.App/containerApps/ca-azeu-aip-uc2-agent-dev": 1000000000.0,
       "/subscriptions/00000000-0000-0000-0000-0000000000d1/resourceGroups/RG-AZEU-AIP-SHD-DEV/providers/Microsoft.App/managedEnvironments/ACA-AZEU-AIP-SHD-DEV": 1000000000.0
     }

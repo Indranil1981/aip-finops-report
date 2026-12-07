@@ -25,6 +25,16 @@
   "foundryAgents": {},
   "usageMapping": [
     {
+      "contains": "acc-cae",
+      "workloadid": "acc",
+      "agentid": "cae"
+    },
+    {
+      "contains": "acc-trc",
+      "workloadid": "acc",
+      "agentid": "trc"
+    },
+    {
       "contains": "trc-",
       "workloadid": "acc",
       "agentid": "trc"

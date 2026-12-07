@@ -28,12 +28,12 @@ class Collect(unittest.TestCase):
                       usage_search_services=("srch-a",), usage_law_workspace_id="ws", usage_law_resource_name="LAW-A")
         metrics = NS(query_resource=lambda *a, **k: NS(metrics=[NS(timeseries=[
             NS(metadata_values={"collectionname": "trc-telemetry"}, data=[NS(total=10)])])]))
-        tables = {"search": [NS(rows=[("acc-docs", 7)])], "law": [NS(rows=[("/x/ca-azeu-aip-acc-cae-agent-dev", 1024)])]}
+        tables = {"search": [NS(rows=[("acc-docs", 7)])], "law": [NS(rows=[("/x/ca-azeu-aip-acc-cae-agt-dev", 1024)])]}
         logs = NS(query_workspace=lambda ws, q, timespan: NS(tables=tables["search" if "MICROSOFT.SEARCH" in q else "law"]))
         usage, notes = collect(settings, "2026-11", metrics, logs)
         self.assertEqual(usage["cosmos-a"]["units"], {"trc-telemetry": 10})
         self.assertEqual(usage["srch-a"]["units"], {"acc-docs": 7.0})
-        self.assertEqual(usage["LAW-A"]["units"], {"/x/ca-azeu-aip-acc-cae-agent-dev": 1024.0})
+        self.assertEqual(usage["LAW-A"]["units"], {"/x/ca-azeu-aip-acc-cae-agt-dev": 1024.0})
         self.assertEqual(notes, [])
 
 

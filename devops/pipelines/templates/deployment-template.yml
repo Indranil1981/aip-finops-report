@@ -1,0 +1,69 @@
+# Stage template: after the environment's approval, publish the code package to the Function App and check it answers.
+# Runs only on the main branch. "deployment:" and "deploy:" are fixed Azure Pipelines keywords for an approval-gated job.
+parameters:
+  - name: DEPLOYMENT_ENVIRONMENT
+    type: string
+  - name: ACA_POOL
+    type: string
+  - name: ADO_SERVICE_CONNECTION
+    type: string
+  - name: ZSCALER_SECURE_FILE
+    type: string
+  - name: RESOURCE_GROUP
+    type: string
+  - name: FUNCTION_APP_NAME
+    type: string
+
+stages:
+  - stage: Release
+    displayName: Release to ${{ parameters.DEPLOYMENT_ENVIRONMENT }}
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: release
+        displayName: Publish to the Function App
+        pool:
+          name: ${{ parameters.ACA_POOL }}
+        environment: ${{ parameters.DEPLOYMENT_ENVIRONMENT }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - download: current
+                  artifact: drop
+
+                - task: DownloadSecureFile@1
+                  name: zscaler
+                  displayName: Get the Zscaler root certificate
+                  inputs:
+                    secureFile: ${{ parameters.ZSCALER_SECURE_FILE }}
+
+                - script: |
+                    set -e
+                    bundle="$(Agent.TempDirectory)/ca-bundle.pem"
+                    if [ -f /etc/ssl/certs/ca-certificates.crt ]; then cat /etc/ssl/certs/ca-certificates.crt > "$bundle"; else : > "$bundle"; fi
+                    cat "$(zscaler.secureFilePath)" >> "$bundle"
+                    echo "##vso[task.setvariable variable=REQUESTS_CA_BUNDLE]$bundle"
+                    echo "##vso[task.setvariable variable=SSL_CERT_FILE]$bundle"
+                    echo "##vso[task.setvariable variable=CA_BUNDLE]$bundle"
+                  displayName: Trust the Zscaler certificate (system roots plus Zscaler)
+
+                - task: AzureFunctionApp@2
+                  displayName: Publish the code to the Function App
+                  inputs:
+                    azureSubscription: ${{ parameters.ADO_SERVICE_CONNECTION }}
+                    appType: functionAppLinux
+                    isFlexConsumption: true
+                    appName: ${{ parameters.FUNCTION_APP_NAME }}
+                    package: $(Pipeline.Workspace)/drop/func-package.zip
+
+                - task: AzureCLI@2
+                  displayName: Check the Function App answers (through the private network)
+                  inputs:
+                    azureSubscription: ${{ parameters.ADO_SERVICE_CONNECTION }}
+                    scriptType: bash
+                    scriptLocation: scriptPath
+                    scriptPath: devops/pipelines/scripts/check-deployment.sh
+                    arguments: ${{ parameters.RESOURCE_GROUP }} ${{ parameters.FUNCTION_APP_NAME }} $(CA_BUNDLE)

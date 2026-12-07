@@ -17,15 +17,15 @@ def row(cost, **tags):
 
 
 def shared(cost, model, service="app-runtime"):
-    return row(cost, workloadid="platform-shared", costcenter="CC-DnA", service=service, sharedresource="true",
+    return row(cost, workloadid="platform-shared", costcenter="dna", service=service, sharedresource="true",
                chargebackmodel=model)
 
 
 class Proportional(unittest.TestCase):
     def setUp(self):
         self.rows = [
-            row(60, workloadid="acc", costcenter="CC-DnA", service="app-runtime", agentid="cae"),
-            row(20, workloadid="acc", costcenter="CC-DnA", service="knowledge-retrieval"),
+            row(60, workloadid="acc", costcenter="dna", service="app-runtime", agentid="cae"),
+            row(20, workloadid="acc", costcenter="dna", service="knowledge-retrieval"),
             row(20, workloadid="hrq", costcenter="CC-HR", service="app-runtime"),
             shared(50, "shared-consumption"),
             shared(10, "platform-baseline", "ai-gateway"),
@@ -66,14 +66,14 @@ class Proportional(unittest.TestCase):
 
 class Rules_(unittest.TestCase):
     def test_missing_chargebackmodel_is_baseline_with_warning(self):
-        rep = build_report([row(10, workloadid="acc", costcenter="CC-DnA", service="a"),
+        rep = build_report([row(10, workloadid="acc", costcenter="dna", service="a"),
                             shared(4, None)], Rules(), "2026-11")
         self.assertEqual(rep["totals"]["platformBaseline"], 4.0)
         self.assertTrue(any("no valid chargebackmodel" in w for w in rep["warnings"]))
 
     def test_fixed_percentages_flag_unknown_use_case(self):
         rules = Rules(method="fixed", fixed_percentages={"acc": 100.0})
-        rep = build_report([row(10, workloadid="acc", costcenter="CC-DnA", service="a"),
+        rep = build_report([row(10, workloadid="acc", costcenter="dna", service="a"),
                             row(10, workloadid="hrq", costcenter="CC-HR", service="a"),
                             shared(20, "shared-consumption")], rules, "2026-11")
         s = {x["workloadid"]: x["sharedShare"] for x in rep["statement"]}
@@ -105,7 +105,7 @@ class FoundryProjects(unittest.TestCase):
                    sharedresource="true", chargebackmodel="shared-consumption", **extra)
 
     def test_project_usage_is_direct_and_the_rest_is_shared(self):
-        rows = [row(10, workloadid="acc", costcenter="CC-DnA", service="app-runtime", agentid="cae"),
+        rows = [row(10, workloadid="acc", costcenter="dna", service="app-runtime", agentid="cae"),
                 row(10, workloadid="hrq", costcenter="CC-HR", service="app-runtime"),
                 self.foundry(30, "proj-acc"), self.foundry(10, "proj-hrq"), self.foundry(6),
                 row(4, workloadid="platform-shared", costcenter="CC-AIP", service="knowledge-retrieval",
@@ -118,14 +118,14 @@ class FoundryProjects(unittest.TestCase):
         self.assertEqual(s["acc"]["sharedShare"], round(10 * 40 / 60, 2))  # split in proportion to direct cost
         self.assertTrue(rep["reconciles"])
         cc = {x["costcenter"]: x["cost"] for x in rep["breakdowns"]["byCostCenter"]}
-        self.assertEqual((cc["CC-DnA"], cc["CC-HR"]), (40.0, 20.0))    # project cost follows the use case's cost centre
+        self.assertEqual((cc["dna"], cc["CC-HR"]), (40.0, 20.0))    # project cost follows the use case's cost centre
         self.assertEqual(cc.get("CC-AIP"), 10.0)                        # only the genuinely shared part stays
         env = {(x["workloadid"], x["environment"]): x["cost"] for x in rep["breakdowns"]["byEnvironment"]}
         self.assertEqual(env[("acc", "dev")], 40.0)
         self.assertEqual(env[("platform-shared", "dev")], 10.0)
 
     def test_unknown_project_is_flagged_and_stays_shared(self):
-        rep = build_report([row(10, workloadid="acc", costcenter="CC-DnA", service="a"), self.foundry(5, "proj-new")],
+        rep = build_report([row(10, workloadid="acc", costcenter="dna", service="a"), self.foundry(5, "proj-new")],
                            self.rules, "2026-11")
         self.assertEqual(rep["totals"]["sharedPool"], 5.0)
         self.assertTrue(any("'proj-new'" in w and "isn't mapped" in w for w in rep["warnings"]))
@@ -149,7 +149,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
 
     def test_attribution_measure(self):
         rules = Rules(foundry_projects={"proj-acc": "acc"})
-        rows = [row(10, workloadid="acc", costcenter="CC-DnA", service="app-runtime"),
+        rows = [row(10, workloadid="acc", costcenter="dna", service="app-runtime"),
                 self.foundry(30, project="proj-acc"),          # attributed
                 self.foundry(6),                                 # no project tag (for example Claude)
                 self.foundry(4, project="proj-new"),            # unmapped project
@@ -159,7 +159,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
         self.assertEqual(f["attributedPercent"], 75.0)
 
     def test_no_shared_foundry_gives_zero_measure(self):
-        f = build_report([row(10, workloadid="acc", costcenter="CC-DnA", service="a")], Rules(), "2026-11")["foundry"]
+        f = build_report([row(10, workloadid="acc", costcenter="dna", service="a")], Rules(), "2026-11")["foundry"]
         self.assertEqual((f["sharedFoundryModelCost"], f["attributedPercent"]), (0.0, 0.0))
 
 
@@ -172,8 +172,8 @@ class SharedChargebackPerResource(unittest.TestCase):
         return CostRow("2026-11", cost, "GBP", "sub", f"/r/{name}", name, "type", "svc", "RG-AZEU-AIP-SHD-DEV", "Usage", tags)
 
     def rows(self):
-        return [row(60, workloadid="acc", costcenter="CC-DnA", service="app-runtime"),
-                row(40, workloadid="uc2", costcenter="CC-DnA", service="app-runtime"),
+        return [row(60, workloadid="acc", costcenter="dna", service="app-runtime"),
+                row(40, workloadid="uc2", costcenter="dna", service="app-runtime"),
                 self.shared_resource("srch-shared", 10, "knowledge-retrieval"),
                 self.shared_resource("stshared", 5, "document-store")]
 
@@ -215,8 +215,8 @@ class MeasuredUsage(unittest.TestCase):
         return CostRow("2026-11", cost, "GBP", "sub", f"/r/{name}", name, "type", "svc", "RG-AZEU-AIP-SHD-DEV", "Usage", tags)
 
     def rows(self):
-        return [row(90, workloadid="acc", costcenter="CC-DnA", service="app-runtime"),
-                row(10, workloadid="uc2", costcenter="CC-DnA", service="app-runtime"),
+        return [row(90, workloadid="acc", costcenter="dna", service="app-runtime"),
+                row(10, workloadid="uc2", costcenter="dna", service="app-runtime"),
                 self.shared("cosmos-azeu-aip-shd-aif-dev", 100, "data-platform"),
                 self.shared("srch-azeu-aip-shd-aif-dev", 50, "knowledge-retrieval")]
 
@@ -279,6 +279,38 @@ class PocRules(unittest.TestCase):
         self.assertEqual({a["workloadid"]: a["amount"] for a in c["allocations"]}, {"acc": 80.0, "tst": 20.0})
         self.assertEqual({a["agentid"]: a["amount"] for a in c["agentAllocations"]}, {"trc": 50.0, "cae": 30.0})
         self.assertTrue(rep["reconciles"])
+
+
+    def test_real_container_names_in_the_shared_account(self):
+        """Names as they exist in DEV: database aip-acc (acc-cae, acc-trc) and Foundry's enterprise_memory, whose
+        containers are named after Foundry project IDs. Unmapped project containers fall back to the rule, with a warning."""
+        acc = row(60, workloadid="acc", costcenter="CC-ACC", service="app-runtime", agentid="cae")
+        tst = row(40, workloadid="tst", costcenter="CC-AIP", service="app-runtime")
+        cosmos = CostRow("2026-11", 100, "GBP", "sub", "/r/cosmos", "cosmos-azeu-aip-shd-aif-dev", "type", "svc", "rg",
+                         "Usage", dict(FULL, workloadid="platform-shared", costcenter="CC-AIP", service="data-platform",
+                                       sharedresource="true", chargebackmodel="shared-consumption"))
+        units = {"acc-cae": 40, "acc-trc": 20, "3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store": 30,
+                 "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1": 10}
+        rep = build_report([acc, tst, cosmos], self.rules, "2026-11",
+                           {"cosmos-azeu-aip-shd-aif-dev": {"signal": "request units", "units": units}})
+        c = next(r for r in rep["sharedChargeback"]["resources"] if r["resource"].startswith("cosmos"))
+        agents = {a["agentid"]: a["amount"] for a in c["agentAllocations"]}
+        self.assertEqual((agents["cae"], agents["trc"]), (40.0, 20.0))          # measured, per agent
+        alloc = {a["workloadid"]: a["amount"] for a in c["allocations"]}
+        self.assertAlmostEqual(alloc["acc"] + alloc["tst"], 100.0)             # everything charged
+        self.assertAlmostEqual(alloc["acc"], 60 + 40 * 0.6)                    # 40% unmapped, split 60/40 by rule
+        self.assertTrue(any("40.0% of measured usage matches no use case" in w for w in rep["warnings"]))
+        self.assertTrue(rep["reconciles"])
+
+    def test_mapping_a_foundry_project_id_removes_the_fallback(self):
+        import copy
+        rules = copy.deepcopy(self.rules)
+        rules.usage_mapping = [("3d379cdc-649a-4530-8b8e-97aa00000000", "acc", ""),
+                               ("d57c7bca-601b-44e5-bf23-be1100000000", "tst", "")] + list(rules.usage_mapping)
+        self.assertEqual(rules.map_usage_key("3d379cdc-649a-4530-8b8e-97aa00000000-agent-entity-store"), ("acc", ""))
+        self.assertEqual(rules.map_usage_key("D57C7BCA-601B-44E5-BF23-BE1100000000-run-state-v1"), ("tst", ""))
+        self.assertEqual(rules.map_usage_key("acc-trc"), ("acc", "trc"))
+        self.assertEqual(rules.map_usage_key("ca-azeu-aip-acc-cae-agent-dev"), ("acc", "cae"))
 
 
 if __name__ == "__main__":

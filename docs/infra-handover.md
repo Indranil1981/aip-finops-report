@@ -1,5 +1,7 @@
 # Infra handover: FinOps chargeback POC (#602)
 
+> **Source of truth:** Azure DevOps task **636**, *Create and tag the DEV resources for the shared-Foundry FinOps POC*. If this page and the task differ, the task wins. One correction to the task: it gives both FinOps storage accounts the name `azeuaipfinopsdev`; storage names are globally unique, so the Function App's storage is `azeuaipfinopsfuncdev` here.
+
 The same content as the Azure DevOps task *Create and tag the DEV resources for the FinOps chargeback POC (#602)*.
 Step-by-step portal instructions: [infra-manual-setup.md](infra-manual-setup.md). Email route and every email setting: [email.md](email.md).
 
@@ -20,7 +22,7 @@ The report charges each cost by its **tags**, so the tags must match exactly as 
 | `platform` | `aip` |
 | `environment` | `dev` |
 | `owner` | `alexandre.brethome@infineum.com` |
-| `costcenter` | **To confirm with finance (section 13):** `<ACC cost centre code>` on ACC's resources and the ACC Foundry project; `<AI Platform cost centre code>` on shared, test and FinOps resources |
+| `costcenter` | `dna` (as in task 636); the test use case's Foundry project: `aiplatform` |
 | `criticality` | `low` |
 | `dataclassification` | `confidential` |
 | `supportgroup` | `dna-run-team` |
@@ -49,17 +51,16 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 |---|---|---|---|
 | Foundry | `AIF-AZEU-AIP-SHD-DEV` | Foundry resource with projects | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `model-hosting` |
 | Azure OpenAI model | In the Foundry | A small model, pay-per-token | None (can't be tagged) |
-| Foundry project for ACC | `PROJ-AZEU-AIP-ACC-DEV` | Connected to the storage, Cosmos DB, AI Search and Application Insights below | `workloadid` = `acc` · `sharedresource` = `false` · `service` = `model-hosting` · `costcenter` = `<ACC cost centre code>` |
+| Foundry project for ACC | `PROJ-AZEU-AIP-ACC-DEV` | Connected to the storage, Cosmos DB, AI Search and Application Insights below | `workloadid` = `acc` · `sharedresource` = `false` · `service` = `model-hosting` · `costcenter` = `dna` |
 | Storage account | `azeuaipshdaifdev` | Standard LRS | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `document-store` |
-| Cosmos DB | `cosmos-azeu-aip-shd-aif-dev` | Serverless; in database `<database>` (name from Vinoth): containers **`trc-telemetry`** and **`cae-telemetry`**, partition keys as Vinoth agrees. The test use case's container is in section 2a | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `data-platform` |
-| AI Search | `srch-azeu-aip-shd-aif-dev` | Basic; API access control **Both** (section 9); test index `acc-documents`, created by Accenture. The test use case's index is in section 2a | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `knowledge-retrieval` |
+| Cosmos DB | `cosmos-azeu-aip-shd-aif-dev` | Provisioned throughput, autoscale (existing account); in database `<database>` (name from Vinoth): ACC's containers (in DEV: `acc-cae`, `acc-trc` in database `aip-acc`), partition keys as Vinoth agrees. Foundry's agent storage (database `enterprise_memory`, containers named after each project's ID) is treated as shared between use cases. The test use case's container is in section 2a | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `data-platform` |
+| AI Search | `srch-azeu-aip-shd-aif-dev` | Standard; API access control **Both** (section 9); test index `acc-documents`, created by Accenture. The test use case's index is in section 2a | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `knowledge-retrieval` |
 | Application Insights (only if shared; decision A7) | `AI-AZEU-AIP-SHD-AIF-DEV` | On `LAW-AZEU-AIP-SHD-DEV` | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `observability` |
-| Log Analytics | `LAW-AZEU-AIP-SHD-DEV` | Pay-as-you-go; **retention at least 90 days** | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `observability` |
+| Log Analytics | `LAW-AZEU-AIP-SHD-DEV` | Pay-as-you-go; **retention at least 90 days; 1 year ideally** | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `observability` |
 | Container Apps environment | `ACA-AZEU-AIP-SHD-DEV` | Consumption plan | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `app-runtime` |
-| Platform MCP server | `ca-azeu-aip-shd-mcp-dev` | Image `mcr.microsoft.com/k8se/quickstart:latest`; minimum replicas 1 | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `app-runtime` |
+| Platform MCP server (optional) | `ca-azeu-aip-shd-mcp-dev` | Image `mcr.microsoft.com/k8se/quickstart:latest`; minimum replicas 1 | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `shared-consumption` · `service` = `app-runtime` |
 | Key Vault | `KV-AZEU-AIP-SHD-AIF-DEV` | Standard | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `platform-baseline` · `service` = `secrets` |
-| Container Registry | (existing name) | Existing | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `platform-baseline` · `service` = `container-registry` |
-| API Management | (existing name) | Existing | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `platform-baseline` · `service` = `ai-gateway` |
+| Container Registry | `crazeuaipshddev` | Existing | `workloadid` = `platform-shared` · `sharedresource` = `true` · `chargebackmodel` = `platform-baseline` · `service` = `container-registry` |
 
 **Naming inside shared services (not a tag):** Cosmos DB containers and AI Search indexes start with their owner (`trc-` and `cae-` for ACC's agents, `acc-` for ACC, `tst-` for the test use case). The report recognises each container's or index's owner from that prefix, to split shared costs by actual use.
 
@@ -71,24 +72,24 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 
 | Item | Name | Where | Settings | Extra tags (tag name = tag value) |
 |---|---|---|---|---|
-| Foundry project | `PROJ-AZEU-AIP-TST-DEV` (name pending Alex's confirmation) | In `AIF-AZEU-AIP-SHD-DEV` | **No connections** to storage, Cosmos DB or AI Search are needed. It uses the Azure OpenAI model already in the Foundry, so no separate model either | `workloadid` = `tst` · `sharedresource` = `false` · `service` = `model-hosting` · `costcenter` = `<AI Platform cost centre code>` (no business owner, so the platform pays) · `expirydate` = `2027-03-31` |
-| Cosmos DB container | `tst-telemetry` | In `cosmos-azeu-aip-shd-aif-dev`, **in the same database as ACC's containers** (name from Vinoth) | Partition key `/id`; serverless, like the account | None: containers can't be tagged; the `tst-` prefix identifies it |
+| Foundry project | `PROJ-AZEU-AIP-TST-DEV` (name pending Alex's confirmation) | In `AIF-AZEU-AIP-SHD-DEV` | **No connections** to storage, Cosmos DB or AI Search are needed. It uses the Azure OpenAI model already in the Foundry, so no separate model either | `workloadid` = `tst` · `sharedresource` = `false` · `service` = `model-hosting` · `costcenter` = `aiplatform` (no business owner, so the platform pays) · `expirydate` = `2027-03-31` |
+| Cosmos DB container | `tst-telemetry` | In `cosmos-azeu-aip-shd-aif-dev`, **in the same database as ACC's containers** (name from Vinoth) | In its own database `aip-tst`, throughput on the database, autoscale with a maximum of 1000 RU/s (the lowest provisioned option, scaling between 100 and 1000 RU/s); partition key `/id` | None: containers can't be tagged; the `tst-` prefix identifies it |
 | AI Search index | `tst-documents` | In `srch-azeu-aip-shd-aif-dev` | **Created by Accenture,** not Infra. Infra only sets API access control to **Both** (section 9) | None: indexes can't be tagged; the `tst-` prefix identifies it |
 
 - **Don't create anything else for `tst`:** no resource group, no Container Apps, no Application Insights, no storage account, no identities.
 - **Access:** the POC team's roles for `tst` are in section 12: Foundry User on the project, the Cosmos DB data role on `tst-telemetry`, and the AI Search roles.
-- **What it costs:** almost nothing. The project costs only what test calls consume (pay-per-token), the container only what test data consumes (serverless), and the index uses the existing Basic service.
+- **What it costs:** almost nothing. The project costs only what test calls consume (pay-per-token), the database scales down to 100 RU/s when idle, and the index uses the existing AI Search service.
 - **After the POC:** delete the project `PROJ-AZEU-AIP-TST-DEV`, the container `tst-telemetry` and the index `tst-documents`. The `expirydate` tag marks the project for clean-up.
 
 ### 3. ACC resources in RG-AZEU-AIP-ACC-DEV
 
 | Resource | Name | Settings | Extra tags (tag name = tag value) |
 |---|---|---|---|
-| CAE agent | `ca-azeu-aip-acc-cae-agent-dev` | In `ACA-AZEU-AIP-SHD-DEV`; image `mcr.microsoft.com/k8se/quickstart:latest`; minimum replicas 1 | `workloadid` = `acc` · `sharedresource` = `false` · `agentid` = `cae` · `service` = `app-runtime` |
-| TRC agent | `ca-azeu-aip-acc-trc-agent-dev` | As above | `workloadid` = `acc` · `sharedresource` = `false` · `agentid` = `trc` · `service` = `app-runtime` |
+| CAE agent | `ca-azeu-aip-acc-cae-agt-dev` | In `ACA-AZEU-AIP-SHD-DEV`; image `mcr.microsoft.com/k8se/quickstart:latest`; minimum replicas 1 | `workloadid` = `acc` · `sharedresource` = `false` · `agentid` = `cae` · `service` = `app-runtime` |
+| TRC agent | `ca-azeu-aip-acc-trc-agt-dev` | As above | `workloadid` = `acc` · `sharedresource` = `false` · `agentid` = `trc` · `service` = `app-runtime` |
 | ACC MCP server | `ca-azeu-aip-acc-mcp-dev` | As above | `workloadid` = `acc` · `sharedresource` = `false` · `service` = `app-runtime` |
-| Application Insights (only if per use case; decision A7) | Name to agree | On `LAW-AZEU-AIP-SHD-DEV` | `workloadid` = `acc` · `sharedresource` = `false` · `service` = `observability` |
-| Test storage, deliberately untagged | `azeuaipshddev` | Standard LRS | **None.** Common tags only; leave out `workloadid` on purpose |
+| Application Insights (per use case) | `AI-AZEU-AIP-ACC-AIF-DEV` | On `LAW-AZEU-AIP-SHD-DEV` | `workloadid` = `acc` · `sharedresource` = `false` · `service` = `observability` |
+| Test storage, deliberately untagged (task 636 places it in `RG-AZEU-AIP-SHD-DEV`) | `azeuaipshddev` | Standard LRS | **None.** Common tags only; leave out `workloadid` on purpose |
 
 - **Why one replica:** no agent code exists yet. One replica keeps the apps running, so they produce hosting cost for the report.
 - **Why the untagged storage:** it proves the report finds untagged cost.
@@ -102,13 +103,13 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | Resource | Name | Why | Settings | Extra tags (tag name = tag value) |
 |---|---|---|---|---|
 | Resource group | `RG-AZEU-AIP-FINOPS-DEV` | Keeps the report's resources and cost together | West Europe | `workloadid` = `finops` |
-| Storage account (cost data) | `stazeuaipfinopsdev` | Receives the daily cost export | Standard LRS; private container `exports`; with a firewall, allow trusted Microsoft services | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `document-store` |
-| Storage account (Function App) | `stazeuaipfinopsfuncdev` | The Function App's own storage: code package, timer state | Standard LRS | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `app-runtime` |
-| Function App | `func-azeu-aip-finops-dev` | Builds, schedules and emails the report | Flex Consumption; Python 3.11; system-assigned identity **on**; Application Insights `appi-azeu-aip-finops-dev` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `app-runtime` |
+| Storage account (cost data) | `azeuaipfinopsdev` | Receives the daily cost export | Standard LRS; private container `exports`; with a firewall, allow trusted Microsoft services | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `document-store` |
+| Storage account (Function App) | `azeuaipfinopsfuncdev` | The Function App's own storage: code package, timer state | Standard LRS | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `app-runtime` |
+| Function App | `func-azeu-aip-finops-dev` | Builds, schedules and emails the report | Flex Consumption; Python 3.11; system-assigned identity **on**; Application Insights `ai-azeu-aip-finops-dev` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `app-runtime` |
 | Flex Consumption plan | `asp-azeu-aip-finops-dev` | Hosts the Function App | Created with it; keep Azure's name if it can't be set | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `app-runtime` |
-| Application Insights | `appi-azeu-aip-finops-dev` | Logs every run; detects failures | Workspace-based, on `LAW-AZEU-AIP-SHD-DEV` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `observability` |
+| Application Insights | `ai-azeu-aip-finops-dev` | Logs every run; detects failures | Workspace-based, on `LAW-AZEU-AIP-SHD-DEV` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `observability` |
 | Action group | `ag-azeu-aip-finops-dev` | Who is told when a run fails | Email to the report owner | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `observability` |
-| Alert rule | `func-azeu-aip-finops-dev-failed-runs` | Raises the alert when a run fails | Log search alert on failed runs in `appi-azeu-aip-finops-dev`, to `ag-azeu-aip-finops-dev` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `observability` |
+| Alert rule | `func-azeu-aip-finops-dev-failed-runs` | Raises the alert when a run fails | Log search alert on failed runs in `ai-azeu-aip-finops-dev`, to `ag-azeu-aip-finops-dev` | `workloadid` = `finops` · `sharedresource` = `false` · `service` = `observability` |
 
 **Only if needed by the AWS email route (section 7):**
 
@@ -123,7 +124,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 
 | Item | Name | Why | Settings |
 |---|---|---|---|
-| Cost Management export | `aip-focus-daily` | Daily cost data with tags: the report's input | Cost and usage (FOCUS); daily month-to-date; into `stazeuaipfinopsdev`, container `exports`, folder `aip/focus-daily`; Parquet or CSV; then **Run now** |
+| Cost Management export | `aip-focus-daily` | Daily cost data with tags: the report's input | Cost and usage (FOCUS); daily month-to-date; into `azeuaipfinopsdev`, container `exports`, folder `aip/focus-daily`; Parquet or CSV; then **Run now** |
 | Tag inheritance | (setting) | Group tags carry over to the cost of resources missing them | Cost Management > Settings > Manage subscription > Tag inheritance > Automatically apply subscription and resource group tags to new data; keep the resource's own tag when tags clash. Needs Cost Management Contributor |
 | Test budget | `aip-finops-dev-budget` | Early warning on test spend | Monthly; alert at 80% to the owner |
 
@@ -131,11 +132,11 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 
 | Role | Scope | Why |
 |---|---|---|
-| Storage Blob Data Reader | Container `exports` in `stazeuaipfinopsdev` | Read the cost data |
+| Storage Blob Data Reader | Container `exports` in `azeuaipfinopsdev` | Read the cost data |
 | Monitoring Reader | `RG-AZEU-AIP-SHD-DEV` | Read Cosmos DB usage per container |
 | Log Analytics Reader | `LAW-AZEU-AIP-SHD-DEV` | Read AI Search and log usage |
 | **Only if the SMTP server uses a username and password:** Key Vault Secrets User | `kv-azeu-aip-finops-dev` | Read the SMTP credentials |
-| **Only if storage key access is disabled:** Storage Blob Data Owner, and Storage Queue Data Contributor | `stazeuaipfinopsfuncdev` | So the Function App uses its own storage with its identity instead of a key |
+| **Only if storage key access is disabled:** Storage Blob Data Owner, and Storage Queue Data Contributor | `azeuaipfinopsfuncdev` | So the Function App uses its own storage with its identity instead of a key |
 
 ### 7. Email through the AWS SMTP route (to be confirmed)
 
@@ -153,7 +154,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 
 | Setting | Value | Why |
 |---|---|---|
-| `EXPORTS_ACCOUNT_URL` | `https://stazeuaipfinopsdev.blob.core.windows.net` | Where the cost files are |
+| `EXPORTS_ACCOUNT_URL` | `https://azeuaipfinopsdev.blob.core.windows.net` | Where the cost files are |
 | `EXPORTS_CONTAINER` | `exports` | The export's container |
 | `EXPORTS_PREFIX` | `aip/focus-daily` | The export's folder |
 | `AIP_SUBSCRIPTION_IDS` | DT AI Platform subscription ID | Limits the report to this subscription |
@@ -207,10 +208,12 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 
 | Item | Setting | Why |
 |---|---|---|
-| Service connection | Workload identity federation; Contributor on `RG-AZEU-AIP-FINOPS-DEV` only | The pipeline publishes the code, with no stored secret |
-| Environment | `aip-finops-dev`, with an approval check | Nothing reaches DEV without approval |
-| Variable group | `aip-finops-dev`: serviceConnection, subscriptionId, resourceGroup, location, functionAppName | The values the pipeline needs |
-| Branch policy | This pipeline as a required build validation on `main` | Every pull request runs the tests |
+| Agent pool | `POOL-AIP-DEV` (self-hosted, inside the network), as the AI Platform's other pipelines | The Function App rejects public traffic, so only in-network agents can publish to it |
+| Secure file | `zscaler-certificate.pem` in Pipelines > Library > Secure files (already there), authorised for the FinOps pipelines | The pipelines trust the company proxy's certificate |
+| Service connection | `SP-AZ-AIP-ACC-DEV` with **Website Contributor** on `func-azeu-aip-finops-dev` added, or a FinOps-only connection (to decide) | The pipeline publishes the code, with no stored secret |
+| Environment | `DEV` (existing), with its approval check | Nothing reaches DEV without approval |
+| Pipelines | `devops/pipelines/finops/deploy-finops-dev.yml` (release) and `devops/pipelines/finops/test-finops.yml` (pull request tests) | Settings are in `devops/pipelines/finops/finops-config.yml`; no variable group needed |
+| Branch policy | `test-finops.yml` as a required build validation on `main` | Every pull request runs the tests |
 
 ### 12. Access for the POC team
 

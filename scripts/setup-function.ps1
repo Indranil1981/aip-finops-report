@@ -6,9 +6,9 @@
 
   Creates (every name is a parameter; the defaults follow Microsoft's Cloud Adoption Framework abbreviations (st, appi, func)
   in Infineum's order (region, platform, area, environment); confirm them before the first run):
-    -ExportStorageName   stazeuaipfinopsdev        export storage account + container "exports" (service = document-store)
-    -RuntimeStorageName  stazeuaipfinopsfuncdev    Function runtime storage                     (service = app-runtime)
-    -AppInsightsName     appi-azeu-aip-finops-dev  Application Insights on the shared workspace (service = observability)
+    -ExportStorageName   azeuaipfinopsdev        export storage account + container "exports" (service = document-store)
+    -RuntimeStorageName  azeuaipfinopsfuncdev    Function runtime storage                     (service = app-runtime)
+    -AppInsightsName     ai-azeu-aip-finops-dev  Application Insights on the shared workspace (service = observability)
     -FunctionAppName     func-azeu-aip-finops-dev  Function App, Flex Consumption, Python 3.11  (service = app-runtime)
     (its Flex Consumption plan)                    tagged after creation                        (service = app-runtime)
 
@@ -23,9 +23,9 @@
 #>
 param(
   [Parameter(Mandatory)] [string] $LogAnalyticsWorkspaceId,                            # the shared workspace in RG-AZEU-AIP-SHD-DEV
-  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $ExportStorageName = "stazeuaipfinopsdev",
-  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $RuntimeStorageName = "stazeuaipfinopsfuncdev",
-  [string] $AppInsightsName = "appi-azeu-aip-finops-dev",
+  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $ExportStorageName = "azeuaipfinopsdev",
+  [ValidatePattern('^[a-z0-9]{3,24}$')] [string] $RuntimeStorageName = "azeuaipfinopsfuncdev",
+  [string] $AppInsightsName = "ai-azeu-aip-finops-dev",
   [ValidatePattern('^[a-z0-9-]{2,60}$')] [string] $FunctionAppName = "func-azeu-aip-finops-dev",
   [string] $Subscription = "DT AI Platform",
   [string] $ResourceGroup = "RG-AZEU-AIP-FINOPS-DEV",
@@ -33,7 +33,7 @@ param(
   [string] $ExportsContainer = "exports",
   [string] $ExportsPrefix = "aip/focus-daily",        # the export's folder in the exports container
   [string] $Owner = "alexandre.brethome@infineum.com",
-  [string] $CostCenter = "CC-DnA",                     # placeholder: use the cost centre code confirmed by finance
+  [string] $CostCenter = "dna",                        # as in task 636; use the code confirmed by finance
   [string] $SupportGroup = "dna-run-team",
   [string] $ExpiryDate = "2027-03-31",
   [switch] $SkipRoleAssignment,                        # Infra makes the role assignments instead (printed at the end)

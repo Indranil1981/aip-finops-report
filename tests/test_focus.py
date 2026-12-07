@@ -17,7 +17,7 @@ class ParseTags(unittest.TestCase):
             self.assertEqual(parse_tags(raw), {})
 
     def test_dict_input(self):
-        self.assertEqual(parse_tags({"CostCenter": "CC-DnA"}), {"costcenter": "CC-DnA"})
+        self.assertEqual(parse_tags({"CostCenter": "dna"}), {"costcenter": "dna"})
 
 
 class ToRow(unittest.TestCase):

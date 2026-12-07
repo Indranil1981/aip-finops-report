@@ -1,0 +1,33 @@
+variables:
+  # Python version used to test and package the code. Must match the Function App's runtime (3.11).
+  PYTHON_VERSION: '3.11'
+
+  # "zscaler-certificate.pem" is the name of the file uploaded in the "Secure files" of DevOps Library.
+  # The company proxy (Zscaler) inspects secure connections, so pip and the Azure CLI must trust it.
+  ZSCALER_SECURE_FILE: zscaler-certificate.pem
+
+
+  ### DEV environment
+
+  # Self-hosted agent pool of virtual machines used to run the devops pipeline.
+  # The Function App is network-restricted (public network access disabled): this pool must have
+  # private network access to it, and the ZScaler SSL certificate issue must be overcome.
+  # The pool is deallocated after 30 minutes of inactivity: a first job may wait a few minutes for a machine.
+  DEV_ACA_POOL: POOL-AIP-DEV
+
+  # Resource Group of the FinOps report
+  DEV_RESOURCE_GROUP: RG-AZEU-AIP-FINOPS-DEV
+
+  # this service principal is used to publish the code from the devops pipeline. It needs:
+  #  - Website Contributor on the Function App func-azeu-aip-finops-dev
+  # To confirm with Infra: reuse SP-AZ-AIP-ACC-DEV (with that role added), or a FinOps-only service connection.
+  DEV_ADO_SERVICE_CONNECTION: SP-AZ-AIP-ACC-DEV
+
+  # Function App that builds, schedules and emails the report
+  DEV_FUNCTION_APP_NAME: func-azeu-aip-finops-dev
+
+  # the devops deployment environment to use (holds the approval check)
+  DEV_DEPLOYMENT_ENVIRONMENT: DEV
+
+
+  ### QA and PROD environments: to add when the report goes beyond DEV (same variables, QA_ and PROD_ prefixes).

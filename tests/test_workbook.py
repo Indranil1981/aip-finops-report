@@ -40,7 +40,7 @@ class Workbook(unittest.TestCase):
         s = self.wb_values["Summary"]
         rows = {s.cell(r, 1).value: [s.cell(r, c).value for c in range(2, 8)] for r in range(16, 22) if s.cell(r, 1).value}
         cc, direct, foundry, share, pct, total = rows["acc"]
-        self.assertEqual((cc, direct, foundry, share, total), ("CC-DnA", 210, 120, 345, 555))
+        self.assertEqual((cc, direct, foundry, share, total), ("dna", 210, 120, 345, 555))
         self.assertAlmostEqual(pct, 1.0)
         self.assertEqual(rows["Total"][5], 613.5)
         self.assertEqual(rows["Kept by the platform (platform-baseline)"][1], 55.5)

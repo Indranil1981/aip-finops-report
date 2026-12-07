@@ -18,8 +18,8 @@ SUB = "00000000-0000-0000-0000-0000000000d1"
 
 BASE = {"platform": "aip", "environment": "dev", "owner": "xxx@infineum.com", "criticality": "low",
         "dataclassification": "confidential", "lifecyclestatus": "build"}
-SHARED = dict(BASE, workloadid="platform-shared", costcenter="CC-DnA", supportgroup="dna-run-team")
-ACC = dict(BASE, workloadid="acc", costcenter="CC-DnA", supportgroup="dna-run-team")
+SHARED = dict(BASE, workloadid="platform-shared", costcenter="dna", supportgroup="dna-run-team")
+ACC = dict(BASE, workloadid="acc", costcenter="dna", supportgroup="dna-run-team")
 
 # (resource name, resource group, type, service name, tags, daily cost)
 RESOURCES = [
@@ -51,9 +51,9 @@ RESOURCES = [
      dict(SHARED, service="data-platform", sharedresource="true", chargebackmodel="shared-consumption"), 0.70),
     ("KV-AZEU-AIP-SHD-AIF-DEV", "RG-AZEU-AIP-SHD-DEV", "microsoft.keyvault/vaults", "Key Vault",
      dict(SHARED, service="secrets", sharedresource="true", chargebackmodel="platform-baseline"), 0.05),
-    ("ca-azeu-aip-acc-cae-agent-dev", "RG-AZEU-AIP-ACC-DEV", "microsoft.app/containerapps", "Azure Container Apps",
+    ("ca-azeu-aip-acc-cae-agt-dev", "RG-AZEU-AIP-ACC-DEV", "microsoft.app/containerapps", "Azure Container Apps",
      dict(ACC, service="app-runtime", sharedresource="false", agentid="cae"), 2.00),
-    ("ca-azeu-aip-acc-trc-agent-dev", "RG-AZEU-AIP-ACC-DEV", "microsoft.app/containerapps", "Azure Container Apps",
+    ("ca-azeu-aip-acc-trc-agt-dev", "RG-AZEU-AIP-ACC-DEV", "microsoft.app/containerapps", "Azure Container Apps",
      dict(ACC, service="app-runtime", sharedresource="false", agentid="trc"), 1.00),
     ("azeuaipshddev", "RG-AZEU-AIP-ACC-DEV", "microsoft.storage/storageaccounts", "Storage", {}, 0.10),
 ]
@@ -64,7 +64,7 @@ COLUMNS = ["ChargePeriodStart", "ChargePeriodEnd", "BillingCurrency", "BilledCos
 
 
 # Optional second, test-only use case, to show shared costs split between two use cases (--second-use-case).
-UC2 = dict(BASE, workloadid="uc2", costcenter="CC-DnA", supportgroup="dna-run-team")
+UC2 = dict(BASE, workloadid="uc2", costcenter="dna", supportgroup="dna-run-team")
 SECOND_USE_CASE = [
     ("AIF-AZEU-AIP-SHD-DEV", "RG-AZEU-AIP-SHD-DEV", "microsoft.cognitiveservices/accounts", "Foundry Models",
      {**SHARED, "service": "model-hosting", "sharedresource": "true", "chargebackmodel": "shared-consumption",

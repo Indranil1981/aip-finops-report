@@ -32,14 +32,14 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 | `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
 | `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
 | `tools/` | `make_package.py` builds the code package; `make_sample_export.py` makes test data; demo inputs in `samples/` |
-| `tests/` | Automated tests (88) |
-| `azure-pipelines.yml` | The CI/CD pipeline |
+| `tests/` | Automated tests (97) |
+| `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, DEV release, pull request tests), `templates/` (test, build, release stages), `scripts/` (health check) |
 
 ## Run it locally (no Azure needed)
 
 ```powershell
 python -m pip install xlsxwriter openpyxl          # openpyxl is only needed for the tests
-python -m unittest discover -s tests -v             # 88 tests
+python -m unittest discover -s tests -v             # 90 tests
 python tools/make_sample_export.py --out sample-export --month 2026-11
 cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
@@ -56,9 +56,11 @@ cd api; python -m report --exports ../sample2 --period 2026-11 --rules ../tools/
 
 ## CI/CD in Azure DevOps
 
-`azure-pipelines.yml` runs the tests on every pull request (through the build validation policy on `main`), and on
-every merge into `main` builds the package and, after an approval, publishes it to the DEV Function App and checks it
-answers. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
+`devops/pipelines/finops/test-finops.yml` runs the tests on every pull request (through the build validation policy on
+`main`). `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: tests, builds the package and,
+after the DEV environment's approval, publishes it to the DEV Function App and checks it answers. Both run on the
+self-hosted pool inside the network (`POOL-AIP-DEV`) and trust the Zscaler certificate; settings are in
+`devops/pipelines/finops/finops-config.yml`. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
 same package locally (`dist/`).
 
 ## Change things without code (Function App settings; full list in docs/email.md)
@@ -85,9 +87,17 @@ same package locally (`dist/`).
 | AI Search | Queries per index (operation logs in the workspace) | `USAGE_SEARCH_SERVICES` |
 | Log Analytics | Billable data per source resource | `USAGE_LAW_RESOURCE_NAME` |
 
-Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`:
-`trc-` and `cae-` to ACC (each agent shown), `acc-` to ACC, `tst-` to the test use case. If collection fails, the
-report still runs, with the agreed rule and a warning.
+Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`
+(case-insensitive "contains"; the first match wins, so specific entries go first):
+
+- `acc-cae` and `acc-trc` (containers in database `aip-acc`) go to ACC and its agents; `acc-` to ACC; `tst-` to the
+  test use case.
+- Foundry's own agent storage (database `enterprise_memory`) has containers named after each **Foundry project's ID**.
+  Add one entry per project when a use case is onboarded, for example
+  `{"contains": "<project id>", "workloadid": "acc"}`. Until then, that usage is split by the agreed rule and the
+  workbook warns with the percentage.
+
+If collection fails, the report still runs, with the agreed rule and a warning.
 
 ## Working in the client's VS Code
 

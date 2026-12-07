@@ -1,0 +1,14 @@
+# Pull request validation for the FinOps report: runs the automated tests.
+# On Azure Repos, pull requests run this pipeline through the branch policy's build validation on main
+# (YAML pr: triggers are ignored there), so no trigger is set here.
+trigger: none
+
+variables:
+  - template: finops-config.yml
+
+stages:
+  - template: ../templates/test-template.yml
+    parameters:
+      ACA_POOL: $(DEV_ACA_POOL)
+      PYTHON_VERSION: $(PYTHON_VERSION)
+      ZSCALER_SECURE_FILE: $(ZSCALER_SECURE_FILE)

@@ -1,0 +1,61 @@
+# Stage template: build the Function App's code package with its Python packages, and keep it for the release stage.
+parameters:
+  - name: ACA_POOL
+    type: string
+  - name: PYTHON_VERSION
+    type: string
+  - name: ZSCALER_SECURE_FILE
+    type: string
+
+stages:
+  - stage: Build
+    displayName: Build the code package
+    dependsOn: Test
+    jobs:
+      - job: build
+        displayName: Build the code package
+        pool:
+          name: ${{ parameters.ACA_POOL }}
+        steps:
+          - task: UsePythonVersion@0
+            displayName: Use Python ${{ parameters.PYTHON_VERSION }}, as in Azure
+            inputs:
+              versionSpec: ${{ parameters.PYTHON_VERSION }}
+
+          - task: DownloadSecureFile@1
+            name: zscaler
+            displayName: Get the Zscaler root certificate
+            inputs:
+              secureFile: ${{ parameters.ZSCALER_SECURE_FILE }}
+
+          - script: |
+              set -e
+              bundle="$(Agent.TempDirectory)/ca-bundle.pem"
+              cat "$(python -c 'import pip._vendor.certifi as c; print(c.where())')" > "$bundle"
+              cat "$(zscaler.secureFilePath)" >> "$bundle"
+              echo "##vso[task.setvariable variable=PIP_CERT]$bundle"
+              echo "##vso[task.setvariable variable=REQUESTS_CA_BUNDLE]$bundle"
+              echo "##vso[task.setvariable variable=SSL_CERT_FILE]$bundle"
+            displayName: Trust the Zscaler certificate (public roots plus Zscaler)
+
+          - script: |
+              set -e
+              python tools/make_package.py --out "$(Agent.TempDirectory)/source.zip"
+              mkdir -p "$(Agent.TempDirectory)/app"
+              cd "$(Agent.TempDirectory)/app"
+              unzip -q ../source.zip
+              pip install --target=".python_packages/lib/site-packages" -r requirements.txt
+            displayName: Build the code package, with its Python packages
+
+          - task: ArchiveFiles@2
+            displayName: Zip the code package
+            inputs:
+              rootFolderOrFile: $(Agent.TempDirectory)/app
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/func-package.zip
+              replaceExistingArchive: true
+
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: drop
+            displayName: Keep the package for the release stage
