@@ -1,16 +1,204 @@
-"""Writes the chargeback report as a formatted Excel workbook (xlsxwriter).
+"""Writes the chargeback report as a formatted Excel workbook (openpyxl).
 
 Totals are real formulas, each stored with its computed value, so the workbook stays consistent if someone
 edits it, and previewers that don't recalculate (for example email previews on phones) still show the numbers.
+openpyxl writes formulas without results, so _Book.save() adds each formula's computed value to the saved file,
+and the workbook also asks Excel to recalculate when it's opened.
+
+The small adapter below (_Book, _Sheet, _Chart) offers the calls the report layout uses, so the layout reads as a
+plain sequence of cells: write(row, col, value, format), write_formula(row, col, formula, format, value), and so on,
+with rows and columns counted from 0.
 """
 from __future__ import annotations
 
 import io
+import re
+import zipfile
+from xml.sax.saxutils import escape
 
-import xlsxwriter
-from xlsxwriter.utility import xl_rowcol_to_cell as cell
+from openpyxl import Workbook
+from openpyxl.chart import BarChart, Reference
+from openpyxl.chart.series import SeriesLabel
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.workbook.properties import CalcProperties
 
 MONEY = "#,##0.00"
+
+
+def cell(row: int, col: int) -> str:
+    """A1-style reference for a 0-based row and column."""
+    return f"{get_column_letter(col + 1)}{row + 1}"
+
+
+class _Style:
+    """A cell format, built from the same keys the report uses (font_name, bold, num_format, top, ...)."""
+
+    def __init__(self, spec: dict):
+        hex_ = lambda v: "FF" + v.lstrip("#").upper()  # noqa: E731
+        self.font = Font(name=spec.get("font_name"), size=spec.get("font_size"), bold=spec.get("bold", False),
+                         italic=spec.get("italic", False), color=hex_(spec["font_color"]) if "font_color" in spec else None)
+        self.fill = PatternFill("solid", fgColor=hex_(spec["bg_color"])) if "bg_color" in spec else None
+        sides = {}
+        if spec.get("border") == 1:
+            sides = {k: Side(style="thin") for k in ("left", "right", "top", "bottom")}
+        if spec.get("top") == 2:
+            sides["top"] = Side(style="medium")
+        self.border = Border(**sides) if sides else None
+        self.alignment = Alignment(wrap_text=spec.get("text_wrap") or None, vertical=spec.get("valign"),
+                                   indent=spec.get("indent", 0))
+        self.number_format = spec.get("num_format")
+
+    def apply(self, c) -> None:
+        c.font = self.font
+        if self.fill:
+            c.fill = self.fill
+        if self.border:
+            c.border = self.border
+        c.alignment = self.alignment
+        if self.number_format:
+            c.number_format = self.number_format
+
+
+class _Chart:
+    """A stacked column chart, built when it's inserted (only the options the report uses)."""
+
+    def __init__(self):
+        self.series, self.title, self.y_format = [], None, None
+
+    def add_series(self, spec: dict) -> None:
+        self.series.append(spec)
+
+    def set_title(self, spec: dict) -> None:
+        self.title = spec.get("name")
+
+    def set_y_axis(self, spec: dict) -> None:
+        self.y_format = spec.get("num_format")
+
+    def set_x_axis(self, spec: dict) -> None:
+        pass
+
+    def set_legend(self, spec: dict) -> None:
+        pass
+
+    def build(self, ws) -> BarChart:
+        chart = BarChart()
+        chart.type, chart.grouping, chart.overlap = "col", "stacked", 100
+        chart.title = self.title
+        chart.legend.position = "b"
+        chart.x_axis.delete = False
+        chart.y_axis.delete = False
+        if self.y_format:
+            chart.y_axis.number_format = self.y_format
+        for s in self.series:
+            _, r1, c1, r2, c2 = s["values"]
+            chart.add_data(Reference(ws, min_col=c1 + 1, min_row=r1 + 1, max_col=c2 + 1, max_row=r2 + 1))
+            chart.series[-1].tx = SeriesLabel(v=s["name"])
+        _, r1, c1, r2, c2 = self.series[0]["categories"]
+        chart.set_categories(Reference(ws, min_col=c1 + 1, min_row=r1 + 1, max_col=c2 + 1, max_row=r2 + 1))
+        chart.width, chart.height = 16.5, 6.5      # cm
+        return chart
+
+
+class _Sheet:
+    def __init__(self, ws, cached: dict):
+        self.ws, self.cached = ws, cached
+
+    @property
+    def name(self) -> str:
+        return self.ws.title
+
+    def write(self, row: int, col: int, value, fmt: _Style | None = None) -> None:
+        c = self.ws.cell(row=row + 1, column=col + 1)
+        c.value = None if value == "" else value
+        if isinstance(value, str) and value.startswith("="):
+            c.data_type = "s"                      # text that starts with "=" stays text, never a formula
+        if fmt:
+            fmt.apply(c)
+
+    write_number = write
+
+    def write_formula(self, row: int, col: int, formula: str, fmt: _Style, value) -> None:
+        c = self.ws.cell(row=row + 1, column=col + 1)
+        c.value = formula
+        if fmt:
+            fmt.apply(c)
+        self.cached[cell(row, col)] = value
+
+    def set_column(self, first: int, last: int, width: float) -> None:
+        for col in range(first, last + 1):
+            self.ws.column_dimensions[get_column_letter(col + 1)].width = width
+
+    def set_row(self, row: int, height: float) -> None:
+        self.ws.row_dimensions[row + 1].height = height
+
+    def freeze_panes(self, row: int, col: int) -> None:
+        self.ws.freeze_panes = cell(row, col)
+
+    def autofilter(self, r1: int, c1: int, r2: int, c2: int) -> None:
+        self.ws.auto_filter.ref = f"{cell(r1, c1)}:{cell(r2, c2)}"
+
+    def insert_chart(self, row: int, col: int, chart: _Chart, options: dict | None = None) -> None:
+        self.ws.add_chart(chart.build(self.ws), cell(row, col))
+
+    def set_landscape(self) -> None:
+        self.ws.page_setup.orientation = "landscape"
+
+    def set_paper(self, size: int) -> None:
+        self.ws.page_setup.paperSize = size
+
+    def fit_to_pages(self, width: int, height: int) -> None:
+        self.ws.sheet_properties.pageSetUpPr.fitToPage = True
+        self.ws.page_setup.fitToWidth, self.ws.page_setup.fitToHeight = width, height
+
+
+class _Book:
+    def __init__(self):
+        self.wb = Workbook()
+        self.wb.remove(self.wb.active)
+        self.wb.calculation = CalcProperties(fullCalcOnLoad=True)    # Excel recalculates when the file opens
+        self.sheets: list[_Sheet] = []
+
+    def add_format(self, spec: dict) -> _Style:
+        return _Style(spec)
+
+    def add_worksheet(self, name: str) -> _Sheet:
+        s = _Sheet(self.wb.create_sheet(name), {})
+        self.sheets.append(s)
+        return s
+
+    def add_chart(self, spec: dict) -> _Chart:
+        return _Chart()
+
+    def worksheets(self) -> list[_Sheet]:
+        return self.sheets
+
+    def save(self) -> bytes:
+        """Saves the workbook, then stores each formula's computed value next to it in the sheet XML."""
+        buf = io.BytesIO()
+        self.wb.save(buf)
+        src = zipfile.ZipFile(io.BytesIO(buf.getvalue()))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+            for item in src.infolist():
+                data = src.read(item.filename)
+                m = re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", item.filename)
+                if m and self.sheets[int(m.group(1)) - 1].cached:
+                    data = _store_results(data.decode("utf-8"), self.sheets[int(m.group(1)) - 1].cached).encode("utf-8")
+                dst.writestr(item, data)
+        return out.getvalue()
+
+
+def _store_results(xml: str, cached: dict) -> str:
+    """Fills the empty <v></v> of each formula cell openpyxl wrote with its computed value."""
+    def fill(m):
+        value = cached.get(m.group(2))
+        if value is None:
+            return m.group(0)
+        if isinstance(value, str):
+            return f'{m.group(1)} t="str"><f>{m.group(3)}</f><v>{escape(value)}</v></c>'
+        return f"{m.group(1)}><f>{m.group(3)}</f><v>{repr(float(value))}</v></c>"
+    return re.sub(r'(<c r="([A-Z]+[0-9]+)"(?: s="[0-9]+")?)><f>(.*?)</f><v></v></c>', fill, xml)
 
 
 class _Formats:
@@ -60,8 +248,7 @@ def _table(ws, f, top: int, headers: list, rows: list, money_cols: set, widths: 
 
 
 def build(rep: dict, period_label: str, partial: bool) -> bytes:
-    buf = io.BytesIO()
-    wb = xlsxwriter.Workbook(buf, {"in_memory": True})
+    wb = _Book()
     f = _Formats(wb)
     t = rep["totals"]
     cur = rep.get("currency") or ""
@@ -256,5 +443,4 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         sheet.set_paper(9)          # A4
         sheet.fit_to_pages(1, 1 if sheet.name == "Summary" else 0)   # Summary on one page; others one page wide
 
-    wb.close()
-    return buf.getvalue()
+    return wb.save()

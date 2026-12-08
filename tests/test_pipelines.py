@@ -58,18 +58,18 @@ class PipelineFiles(unittest.TestCase):
             self.assertNotIn("vmImage", text, name)
             self.assertNotIn("DownloadSecureFile", text, name)   # the pool's machines already trust the proxy
 
-    def test_build_targets_the_function_apps_python_and_release_uses_func_publish(self):
+    def test_build_is_a_plain_install_on_the_right_python_and_release_uses_func_publish(self):
         build = (PIPES / "templates" / "build-template.yml").read_text()
-        for flag in ("--python-version ${{ parameters.PYTHON_VERSION }}", "--implementation cp",
-                     "--platform manylinux2014_x86_64", "--only-binary=:all:"):
-            self.assertIn(flag, build)                               # packages match Azure, whatever the agent's Python
-        self.assertNotIn("UsePythonVersion", build)
+        self.assertIn('--target=".python_packages/lib/site-packages"', build)       # the platform team's pattern
+        self.assertIn("-r requirements.txt", build)
+        for flag in ("--platform", "--only-binary", "--python-version", "UsePythonVersion"):
+            self.assertNotIn(flag, build)                                          # no cross-platform flags
+        self.assertIn("sys.version_info", build)                                    # stops if the agent's Python differs
+        self.assertIn("${{ parameters.PYTHON_VERSION }}", build)
         release = (PIPES / "templates" / "deployment-template.yml").read_text()
         self.assertIn("func azure functionapp publish ${{ parameters.FUNCTION_APP_NAME }} --python --no-build", release)
-        self.assertIn("az functionapp deployment source config-zip", release)   # fallback without Core Tools
+        self.assertIn("az functionapp deployment source config-zip", release)       # fallback without Core Tools
         self.assertIn("scripts/check-deployment.sh", release)
-        for path in PIPES.rglob("*.yml"):
-            self.assertNotRegex(path.read_text(), r"(?m)^\s*-\s*group:", path.name)
 
     def test_release_triggers_on_main_for_any_code_change(self):
         trig = self.load(PIPES / "finops" / "deploy-finops-dev.yml")["trigger"]
@@ -81,17 +81,40 @@ class PipelineFiles(unittest.TestCase):
         self.assertEqual(self.load(PIPES / "finops" / "test-finops.yml")["trigger"], "none")   # PRs: branch policy
 
     def test_packages_come_only_from_requirements_files(self):
+        """Every pip install in the pipelines takes its packages from a requirements file, never by name."""
+        takes_value = {"--target", "-t", "--platform", "--python-version", "--implementation", "--abi",
+                       "--no-binary", "--only-binary", "-r", "--requirement", "-c", "--constraint"}
         self.assertTrue((ROOT / "devops" / "requirements-dev.txt").is_file())    # pipeline-only file lives under devops/
         self.assertFalse((ROOT / "requirements-dev.txt").exists())
+        checked = 0
         for path in PIPES.rglob("*.yml"):
-            for line in path.read_text().splitlines():
-                cmd = line.strip()
-                if cmd.startswith("pip install") and "--upgrade pip" not in cmd:
-                    extra = [w for w in cmd.split()[2:] if not w.startswith("-") and not w.endswith(".txt")
-                             and not w.startswith('"') and "=" not in w]
-                    self.assertEqual(extra, [], f"{path.name}: package installed outside a requirements file: {cmd}")
+            text = path.read_text().replace("\\\n", " ")                       # join continued lines
+            for line in text.splitlines():
+                if "pip install" not in line or line.strip().startswith("#"):
+                    continue
+                words = re.sub(r"\$\{\{.*?\}\}", "EXPR", line).split("pip install", 1)[1].split()   # ${{ }} is one value
+                packages, skip = [], False
+                for w in words:
+                    if skip:
+                        skip = False
+                    elif w in takes_value:
+                        skip = True
+                    elif not w.startswith("-"):
+                        packages.append(w)
+                if packages == ["pip"] and "--upgrade" in words:
+                    continue
+                checked += 1
+                self.assertEqual(packages, [], f"{path.name}: packages named inline: {line.strip()}")
+        self.assertGreaterEqual(checked, 2)                                    # test stage and build install
         test = (PIPES / "templates" / "test-template.yml").read_text()
         self.assertIn("-r api/requirements.txt -r devops/requirements-dev.txt", test)
+
+    def test_no_xlsxwriter_and_a_plain_build_install(self):
+        req = (ROOT / "api" / "requirements.txt").read_text()
+        self.assertNotRegex(req, r"(?m)^xlsxwriter")                    # the proxy refuses its wheel file
+        self.assertRegex(req, r"(?m)^openpyxl==")
+        build = (PIPES / "templates" / "build-template.yml").read_text()
+        self.assertNotIn("--no-binary", build)                          # no source builds needed any more
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")

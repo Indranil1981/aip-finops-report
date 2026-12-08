@@ -37,10 +37,6 @@ class Collect(unittest.TestCase):
         self.assertEqual(notes, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RealAzureMonitorLibrary(unittest.TestCase):
     """Runs where the real azure-monitor-query is installed (the pipeline's test stage), not on a bare laptop."""
 
@@ -53,3 +49,7 @@ class RealAzureMonitorLibrary(unittest.TestCase):
         self.assertTrue(hasattr(amq, "LogsQueryClient"), "LogsQueryClient missing from azure-monitor-query")
         self.assertTrue(hasattr(amq, "MetricsQueryClient"),
                         "MetricsQueryClient missing: keep azure-monitor-query below 2.0 in api/requirements.txt")
+
+
+if __name__ == "__main__":
+    unittest.main()

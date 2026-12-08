@@ -1,7 +1,7 @@
 # Stage template: build the Function App's code package with its Python packages, and keep it for the release stage.
-# Runs on the self-hosted pool, as the platform's other Function App pipelines do (its machines already trust the
-# company proxy, so pip needs no extra certificate set-up). The packages are downloaded as ready-built files for the
-# Function App's Python version on Linux, so they match Azure whatever Python the pool's machine has.
+# Runs on the self-hosted pool, as the platform's other Function App pipelines do: a plain pip install into
+# .python_packages, which the release publishes with "func publish --no-build" (Azure installs nothing itself).
+# pip picks packages for the Python that runs it, so the build first checks that Python matches the Function App's.
 parameters:
   - name: ACA_POOL
     type: string
@@ -21,15 +21,15 @@ stages:
           - script: |
               set -e
               python3 --version
+              # Compiled packages (pyarrow, cryptography) only work on the Python they were installed for:
+              # stop here, rather than produce a package that fails in Azure.
+              python3 -c "import sys; want = '${{ parameters.PYTHON_VERSION }}'; have = '%d.%d' % sys.version_info[:2]; sys.exit(0 if have == want else 'This agent runs Python ' + have + ', but the Function App runs Python ' + want + '. Packages must be installed with the same Python version.')"
               python3 tools/make_package.py --out "$(Agent.TempDirectory)/source.zip"
               mkdir -p "$(Agent.TempDirectory)/app"
               cd "$(Agent.TempDirectory)/app"
               unzip -q ../source.zip
-              python3 -m pip install --target=".python_packages/lib/site-packages" \
-                --python-version ${{ parameters.PYTHON_VERSION }} --implementation cp \
-                --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 \
-                --only-binary=:all: -r requirements.txt
-            displayName: Build the code package, with packages for Python ${{ parameters.PYTHON_VERSION }} on Linux
+              python3 -m pip install --target=".python_packages/lib/site-packages" -r requirements.txt
+            displayName: Build the code package (Python ${{ parameters.PYTHON_VERSION }})
 
           - task: ArchiveFiles@2
             displayName: Zip the code package

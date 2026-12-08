@@ -34,9 +34,10 @@ devops/pipelines/
 - **The company proxy (Zscaler).** The self-hosted pool's machines already trust it, as for the platform's other
   Function App pipelines, so pip and the Azure CLI need no extra certificate set-up. (The certificate secure file is
   only needed inside Docker builds, which this pipeline doesn't use.)
-- **Packages that match Azure.** The build stage uses the pool machine's own Python, but downloads ready-built
-  packages for the Function App's Python version (`PYTHON_VERSION`, 3.11) on Linux, so they match Azure whatever
-  Python the machine has.
+- **Packages that match Azure.** The build stage runs a plain `pip install` into `.python_packages`, as the platform's
+  other Function App pipelines do. pip picks packages for the Python that runs it, so the build first checks the pool
+  machine runs the Function App's Python version (`PYTHON_VERSION`, 3.11), and stops with a clear message if not.
+  The workbook is written with `openpyxl`: the company proxy refuses `xlsxwriter`'s wheel file.
 - **Publishing as the platform does.** The release stage publishes with Azure Functions Core Tools
   (`func azure functionapp publish --python --no-build`), as the platform's Function App pipelines do, and falls back
   to the Azure CLI's zip upload on an agent without Core Tools.

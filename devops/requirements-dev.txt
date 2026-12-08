@@ -2,5 +2,5 @@
 # local test runs, never shipped with the Function App (the app's own packages are in api/requirements.txt).
 # Install both for the tests, from the repository's root:
 #   pip install -r api/requirements.txt -r devops/requirements-dev.txt
-openpyxl>=3.1,<4    # the tests open the generated Excel workbooks
+# (openpyxl, which the tests also use to read the workbooks, is a runtime package: it's in api/requirements.txt)
 PyYAML>=6,<7        # the tests check the pipeline files in devops/pipelines
