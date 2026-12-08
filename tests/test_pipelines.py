@@ -58,14 +58,14 @@ class PipelineFiles(unittest.TestCase):
             self.assertNotIn("vmImage", text, name)
             self.assertNotIn("DownloadSecureFile", text, name)   # the pool's machines already trust the proxy
 
-    def test_build_is_a_plain_install_on_the_right_python_and_release_uses_func_publish(self):
+    def test_build_targets_the_function_apps_python_whatever_the_agent_has(self):
         build = (PIPES / "templates" / "build-template.yml").read_text()
-        self.assertIn('--target=".python_packages/lib/site-packages"', build)       # the platform team's pattern
-        self.assertIn("-r requirements.txt", build)
-        for flag in ("--platform", "--only-binary", "--python-version", "UsePythonVersion"):
-            self.assertNotIn(flag, build)                                          # no cross-platform flags
-        self.assertIn("sys.version_info", build)                                    # stops if the agent's Python differs
-        self.assertIn("${{ parameters.PYTHON_VERSION }}", build)
+        self.assertIn('--target=".python_packages/lib/site-packages"', build)
+        for flag in ("--python-version ${{ parameters.PYTHON_VERSION }}", "--implementation cp",
+                     "--platform manylinux2014_x86_64", "--only-binary=:all:", "-r requirements.txt"):
+            self.assertIn(flag, build)                     # packages for the Function App's Python, not the agent's
+        self.assertNotIn("UsePythonVersion", build)        # the pool can't provide other Python versions
+        self.assertNotIn("--no-binary", build)             # every package is available ready-built
         release = (PIPES / "templates" / "deployment-template.yml").read_text()
         self.assertIn("func azure functionapp publish ${{ parameters.FUNCTION_APP_NAME }} --python --no-build", release)
         self.assertIn("az functionapp deployment source config-zip", release)       # fallback without Core Tools
