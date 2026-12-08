@@ -100,5 +100,28 @@ class Workbook(unittest.TestCase):
             self.assertAlmostEqual(share, 120 / 135, places=4)
 
 
+
+class StoredResults(unittest.TestCase):
+    """The stored-value step must work however openpyxl wrote the empty value (with or without lxml)."""
+
+    def test_every_form_of_empty_value(self):
+        from report.workbook import _store_results
+        for empty in ("<v></v>", "<v/>", "<v />", ""):
+            xml = f'<c r="B10" s="3"><f>SUM(B2:B9)</f>{empty}</c><c r="G20"><f>IF(A1=0,"Yes","No")</f>{empty}</c>'
+            out = _store_results(xml, {"B10": 613.5, "G20": "Yes"})
+            self.assertIn('<c r="B10" s="3"><f>SUM(B2:B9)</f><v>613.5</v></c>', out, empty)
+            self.assertIn('<c r="G20" t="str"><f>IF(A1=0,"Yes","No")</f><v>Yes</v></c>', out, empty)
+
+    def test_existing_type_attribute_is_replaced_not_duplicated(self):
+        from report.workbook import _store_results
+        out = _store_results('<c r="A1" t="n"><f>1+1</f><v /></c>', {"A1": "ok"})
+        self.assertEqual(out.count("t="), 1)
+        self.assertIn('t="str"', out)
+
+    def test_cells_without_a_known_value_are_left_alone(self):
+        from report.workbook import _store_results
+        xml = '<c r="C3"><f>1+1</f><v /></c>'
+        self.assertEqual(_store_results(xml, {}), xml)
+
 if __name__ == "__main__":
     unittest.main()

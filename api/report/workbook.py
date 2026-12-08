@@ -190,15 +190,21 @@ class _Book:
 
 
 def _store_results(xml: str, cached: dict) -> str:
-    """Fills the empty <v></v> of each formula cell openpyxl wrote with its computed value."""
+    """Stores each formula cell's computed value in the sheet XML openpyxl wrote.
+
+    openpyxl writes the empty value differently depending on its XML library: <v></v> with lxml, <v /> without it
+    (as on Azure and the pipeline's agents). Every form is handled, as is a cell with no value element at all.
+    """
     def fill(m):
-        value = cached.get(m.group(2))
+        ref, attrs, formula = m.group(1), m.group(2), m.group(3)
+        value = cached.get(ref)
         if value is None:
             return m.group(0)
+        attrs = re.sub(r'\s+t="[^"]*"', "", attrs)                  # the type is set below
         if isinstance(value, str):
-            return f'{m.group(1)} t="str"><f>{m.group(3)}</f><v>{escape(value)}</v></c>'
-        return f"{m.group(1)}><f>{m.group(3)}</f><v>{repr(float(value))}</v></c>"
-    return re.sub(r'(<c r="([A-Z]+[0-9]+)"(?: s="[0-9]+")?)><f>(.*?)</f><v></v></c>', fill, xml)
+            return f'<c r="{ref}"{attrs} t="str"><f>{formula}</f><v>{escape(value)}</v></c>'
+        return f'<c r="{ref}"{attrs}><f>{formula}</f><v>{repr(float(value))}</v></c>'
+    return re.sub(r'<c r="([A-Z]+[0-9]+)"([^>]*?)><f>(.*?)</f>(?:<v>\s*</v>|<v\s*/>)?</c>', fill, xml, flags=re.S)
 
 
 class _Formats:
