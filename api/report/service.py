@@ -10,6 +10,7 @@ from chargeback.config import Rules, Settings
 from chargeback.engine import build_report
 
 from . import mailer, periods, workbook
+from .errors import ExplainingStore, ReportError
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -32,11 +33,14 @@ def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, 
              usage: dict | None = None, usage_collector=None) -> ReportResult:
     today = today or datetime.now(timezone.utc).date()
     period = periods.resolve(spec, today)
-    runs = latest_run_per_period(exports_store, settings.exports_prefix)
+    store = ExplainingStore(exports_store, settings.exports_account_url, settings.exports_container)
+    with _export_files(period):
+        runs = latest_run_per_period(store, settings.exports_prefix)
     if period not in runs:
         raise NoData(f"No Cost Management export data for {period}.")
     folder, blobs = runs[period]
-    rows = load_rows(exports_store, blobs, rules, period, settings.subscription_ids)
+    with _export_files(period):
+        rows = load_rows(store, blobs, rules, period, settings.subscription_ids)
     notes = []
     if usage is None and usage_collector is not None:
         try:
@@ -51,6 +55,60 @@ def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, 
     content = workbook.build(rep, label, partial)
     name = f"aip-chargeback-{period}{'-month-to-date' if partial else ''}.xlsx"
     return ReportResult(period, label, partial, name, content, rep)
+
+
+class _export_files:
+    """Turns a failure while parsing export files (not a storage failure: those are explained already) into a clear
+    error naming the period."""
+
+    def __init__(self, period: str):
+        self.period = period
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if exc is None or isinstance(exc, (ReportError, NoData)):
+            return False
+        raise ReportError(
+            f"The export files for {self.period} couldn't be read ({type(exc).__name__}: {exc}).", 500,
+            kind="export-file",
+            hint="The export may be incomplete or in an unexpected format: check its format (CSV or Parquet, "
+                 "FOCUS dataset), run it again, then retry.") from exc
+
+
+def load_config():
+    """Reads and checks the settings (from the environment) and the rules before anything touches Azure.
+    Returns (settings, rules)."""
+    import os
+    url = (os.environ.get("EXPORTS_ACCOUNT_URL") or "").strip()
+    if not url:
+        raise ReportError("The setting EXPORTS_ACCOUNT_URL is missing.", 500, kind="configuration",
+                          hint="Add it under Settings > Environment variables (https://<storage account>"
+                               ".blob.core.windows.net), then retry.")
+    if not url.lower().startswith("https://"):
+        raise ReportError(f"The setting EXPORTS_ACCOUNT_URL must start with https:// (it is {url!r}).", 500,
+                          kind="configuration")
+    try:
+        settings = Settings.from_env()
+    except (ValueError, TypeError) as exc:
+        raise ReportError(f"A setting has an invalid value ({exc}).", 500, kind="configuration",
+                          hint="Check the numbers and lists under Settings > Environment variables.") from exc
+    try:
+        rules = Rules.load(settings.rules_path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ReportError(f"The allocation rules ({settings.rules_path}) couldn't be loaded "
+                          f"({type(exc).__name__}: {exc}).", 500, kind="configuration",
+                          hint="The rules file is part of the code package: check the last release.") from exc
+    return settings, rules
+
+
+def load_mail_settings(env: dict | None = None) -> "mailer.MailSettings":
+    try:
+        return mailer.MailSettings.from_env(env) if env is not None else mailer.MailSettings.from_env()
+    except (ValueError, TypeError) as exc:
+        raise ReportError(f"An email setting has an invalid value ({exc}).", 500, kind="configuration",
+                          hint="Check the SMTP_* and REPORT_* settings under Settings > Environment variables.") from exc
 
 
 def to_payload(result: ReportResult) -> dict:
@@ -125,17 +183,25 @@ def send_from_env(spec: str | None, recipients=None) -> dict:  # pragma: no cove
     from chargeback.store import BlobStore
     from chargeback.usage import collect_from_env
 
-    settings = Settings.from_env()
-    rules = Rules.load(settings.rules_path)
-    return send(BlobStore(settings.exports_account_url, settings.exports_container), settings, rules,
-                mailer.MailSettings.from_env(), spec, usage_collector=collect_from_env, recipients=recipients)
+    settings, rules = load_config()
+    mail = load_mail_settings()
+    return send(_blob_store(BlobStore, settings), settings, rules, mail, spec, usage_collector=collect_from_env,
+                recipients=recipients)
 
 
 def generate_from_env(spec: str | None) -> ReportResult:  # pragma: no cover - needs Azure
     from chargeback.store import BlobStore
     from chargeback.usage import collect_from_env
 
-    settings = Settings.from_env()
-    rules = Rules.load(settings.rules_path)
-    return generate(BlobStore(settings.exports_account_url, settings.exports_container), settings, rules, spec,
+    settings, rules = load_config()
+    return generate(_blob_store(BlobStore, settings), settings, rules, spec,
                     usage_collector=collect_from_env)
+
+
+def _blob_store(cls, settings: Settings):
+    """Creates the Azure store; a failure here (for example an invalid address) is explained like any other."""
+    try:
+        return cls(settings.exports_account_url, settings.exports_container)
+    except Exception as exc:
+        raise ReportError(f"The export storage couldn't be opened ({type(exc).__name__}: {exc}).", 500,
+                          kind="configuration", hint="Check EXPORTS_ACCOUNT_URL and EXPORTS_CONTAINER.") from exc

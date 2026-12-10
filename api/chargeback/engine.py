@@ -273,6 +273,14 @@ def _rule_weights(direct: dict, rules: Rules, warnings: list, pool: float) -> di
     return {w: max(v, 0.0) / base for w, v in direct.items()}
 
 
+def _unmatched_names(unmatched: dict, total: float, limit: int = 5) -> str:
+    """'Unmatched: a (81.2%), b (15.0%), and 3 more.' Largest first, names in full (they're needed for the mapping)."""
+    ranked = sorted(unmatched.items(), key=lambda kv: (-kv[1], str(kv[0])))
+    shown = ", ".join(f"{k} ({round(100 * v / total, 1)}%)" for k, v in ranked[:limit])
+    more = f", and {len(ranked) - limit} more" if len(ranked) > limit else ""
+    return f" Unmatched: {shown}{more}."
+
+
 def _allocate_resource(cost: float, entry, rule_weights: dict, rules: Rules, warnings: list, name: str):
     """Splits one shared resource. Returns (allocations, agent allocations, method, signal).
 
@@ -283,7 +291,7 @@ def _allocate_resource(cost: float, entry, rule_weights: dict, rules: Rules, war
     units = (entry or {}).get("units") or {}
     total = sum(v for v in units.values() if v and v > 0)
     if entry and total > 0:
-        mapped, unmapped = defaultdict(float), 0.0
+        mapped, unmapped, unmatched = defaultdict(float), 0.0, defaultdict(float)
         for key, value in units.items():
             if not value or value <= 0:
                 continue
@@ -292,6 +300,7 @@ def _allocate_resource(cost: float, entry, rule_weights: dict, rules: Rules, war
                 mapped[target] += value
             else:
                 unmapped += value
+                unmatched[key] += value
         if mapped:
             for (workload, agent), value in mapped.items():
                 amount = cost * value / total
@@ -301,12 +310,14 @@ def _allocate_resource(cost: float, entry, rule_weights: dict, rules: Rules, war
             rule_part = cost * unmapped / total
             if unmapped:
                 warnings.append(f"{name}: {round(100 * unmapped / total, 1)}% of measured usage matches no use case in "
-                                "rules.json (usageMapping); that part was split by the agreed rule.")
+                                "rules.json (usageMapping); that part was split by the agreed rule."
+                                + _unmatched_names(unmatched, total))
                 for workload, weight in rule_weights.items():
                     alloc[workload] += rule_part * weight
             alloc["__rule_part__"] = rule_part
             return dict(alloc), dict(agent_alloc), "measured", entry.get("signal", "measured usage")
-        warnings.append(f"{name}: measured usage found, but none matches a use case in rules.json; split by the agreed rule.")
+        warnings.append(f"{name}: measured usage found, but none matches a use case in rules.json; split by the agreed rule."
+                        + _unmatched_names(unmatched, total))
     for workload, weight in rule_weights.items():
         alloc[workload] += cost * weight
     return dict(alloc), dict(agent_alloc), "rule", "agreed rule (" + rules.method + ")"

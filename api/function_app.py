@@ -15,7 +15,11 @@ import json
 
 import azure.functions as func
 
-from report import endpoints
+from chargeback import tls
+
+tls.trust_company_proxy()   # before any outbound call: trust Zscaler's certificate (api/certs), see chargeback/tls.py
+
+from report import endpoints  # noqa: E402 - after the certificate set-up
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 

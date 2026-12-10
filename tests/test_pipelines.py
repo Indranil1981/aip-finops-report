@@ -1,4 +1,5 @@
 """Checks the Azure DevOps pipeline files (devops/pipelines), which follow the AI Platform's pipeline structure."""
+import json
 import os
 import re
 import shutil
@@ -121,9 +122,12 @@ class PipelineFiles(unittest.TestCase):
 class HealthCheckScript(unittest.TestCase):
     """Runs check-deployment.sh with stand-in az and curl commands."""
 
-    def run_script(self, curl_succeeds_on):
+    def run_script(self, curl_succeeds_on, show_says="func-test.azurewebsites.net", resource_says=""):
+        """show_says / resource_says: what the stand-in returns for az functionapp show / az resource show."""
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "az").write_text("#!/usr/bin/env bash\necho func-test.azurewebsites.net\n")
+            Path(tmp, "az").write_text(
+                "#!/usr/bin/env bash\n"
+                f'if [ "$1" = functionapp ]; then echo "{show_says}"; else echo "{resource_says}"; fi\n')
             Path(tmp, "curl").write_text(
                 "#!/usr/bin/env bash\n"
                 f"n=$(( $(cat {tmp}/count 2>/dev/null || echo 0) + 1 )); echo $n > {tmp}/count\n"
@@ -149,11 +153,24 @@ class HealthCheckScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("attempt 3", r.stdout)
 
+    def test_empty_address_from_functionapp_show_falls_back_to_the_resource_api(self):
+        r, calls = self.run_script(curl_succeeds_on=1, show_says="", resource_says="func-res.azurewebsites.net")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("https://func-res.azurewebsites.net/api/health", calls)      # not https:///api/health
+
+    def test_no_address_anywhere_uses_the_standard_one(self):
+        for empty in ("", "None"):
+            r, calls = self.run_script(curl_succeeds_on=1, show_says=empty, resource_says=empty)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("https://app.azurewebsites.net/api/health", calls)       # "app" is the name passed
+            self.assertIn("using the standard address", r.stdout)
+
     def test_fails_after_six_attempts_with_a_clear_error(self):
         r, calls = self.run_script(curl_succeeds_on=99)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(calls.count("/api/health"), 6)
         self.assertIn("did not answer its health check", r.stdout)
+
 
 
 if __name__ == "__main__":

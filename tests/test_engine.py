@@ -300,7 +300,26 @@ class PocRules(unittest.TestCase):
         self.assertAlmostEqual(alloc["acc"] + alloc["tst"], 100.0)             # everything charged
         self.assertAlmostEqual(alloc["acc"], 60 + 40 * 0.6)                    # 40% unmapped, split 60/40 by rule
         self.assertTrue(any("40.0% of measured usage matches no use case" in w for w in rep["warnings"]))
+        note = next(w for w in rep["warnings"] if "matches no use case" in w)
+        self.assertIn("Unmatched: 3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store (30.0%), "
+                      "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1 (10.0%).", note)   # largest first, in full
         self.assertTrue(rep["reconciles"])
+
+    def test_unmatched_names_are_capped_and_listed_when_nothing_matches(self):
+        from chargeback.engine import _unmatched_names
+        many = {f"container-{i}": 10 - i for i in range(8)}                    # 8 names, total 52
+        text = _unmatched_names(many, 52)
+        self.assertTrue(text.startswith(" Unmatched: container-0 (19.2%), container-1 (17.3%)"))
+        self.assertTrue(text.endswith(", and 3 more."))
+        self.assertEqual(text.count("("), 5)                                  # five shown
+        acc = row(60, workloadid="acc", costcenter="CC-ACC", service="app-runtime")
+        cosmos = CostRow("2026-11", 100, "GBP", "sub", "/r/cosmos", "cosmos-azeu-aip-shd-aif-dev", "type", "svc", "rg",
+                         "Usage", dict(FULL, workloadid="platform-shared", costcenter="CC-AIP", service="data-platform",
+                                       sharedresource="true", chargebackmodel="shared-consumption"))
+        rep = build_report([acc, cosmos], self.rules, "2026-11",
+                           {"cosmos-azeu-aip-shd-aif-dev": {"signal": "request units", "units": {"enterprise-x": 3, "y": 1}}})
+        note = next(w for w in rep["warnings"] if "none matches a use case" in w)
+        self.assertIn("Unmatched: enterprise-x (75.0%), y (25.0%).", note)
 
     def test_mapping_a_foundry_project_id_removes_the_fallback(self):
         import copy

@@ -8,7 +8,20 @@ resource_group="$1"
 app_name="$2"
 ca_bundle="${3:-}"
 
-host=$(az functionapp show -g "$resource_group" -n "$app_name" --query defaultHostName -o tsv)
+# The app's address. Depending on the Azure CLI version, a Flex Consumption app returns it at the top level or under
+# properties (az functionapp show gave nothing at the top level on the pool); the generic resource API always has it
+# under properties. If both are empty, use the standard address.
+host=$(az functionapp show -g "$resource_group" -n "$app_name" \
+  --query "defaultHostName || properties.defaultHostName" -o tsv 2>/dev/null || true)
+if [ -z "$host" ] || [ "$host" = "None" ]; then
+  host=$(az resource show -g "$resource_group" -n "$app_name" --resource-type Microsoft.Web/sites \
+    --query properties.defaultHostName -o tsv 2>/dev/null || true)
+fi
+if [ -z "$host" ] || [ "$host" = "None" ]; then
+  host="$app_name.azurewebsites.net"
+  echo "Could not read the app's address from Azure; using the standard address"
+fi
+echo "Checking https://$host/api/health"
 curl_ca=()
 if [ -n "$ca_bundle" ] && [ -f "$ca_bundle" ]; then curl_ca=(--cacert "$ca_bundle"); fi
 

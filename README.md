@@ -65,6 +65,37 @@ platform's other Function App pipelines do; settings are in
 `devops/pipelines/finops/finops-config.yml`. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
 same package locally (`dist/`).
 
+## The company proxy's certificate (Zscaler)
+
+The app's outbound HTTPS (Azure Monitor, Log Analytics, the mail server) passes through Zscaler, which inspects TLS
+with its own certificate. Put Zscaler's root certificate in `api/certs/` (`.pem`, `.crt` or `.cer`; it's public, not a
+secret). At start-up, `chargeback/tls.py` adds it to the standard public certificates and points `SSL_CERT_FILE` and
+`REQUESTS_CA_BUNDLE` at the result, as in the platform's DSP Function App. Without it, measured usage falls back to the
+agreed rule with a certificate warning, and email through the proxy fails.
+
+## When something fails: the answers
+
+Every failure returns JSON with `error` (what happened), `kind` (a short code, also in the logs) and, where it helps,
+`hint` (what to check). The scheduled run logs the same reason, then fails, so the failure alert fires.
+
+| HTTP | `kind` | Meaning | Check |
+|---|---|---|---|
+| 400 | `period` | The requested period isn't valid | Use `previous-month`, `month-to-date` or `YYYY-MM` |
+| 404 | `no-data` | No export files for that month yet | The Cost Management export's run history |
+| 422 | `recipients` | No recipient in the allowed domains | `REPORT_RECIPIENTS`, `REPORT_ALLOWED_DOMAIN(S)` |
+| 409 | `not-reconciled` | The statement doesn't reconcile, and sending is switched off for that case | The workbook's checks; `REPORT_SEND_WHEN_NOT_RECONCILED` |
+| 503 | `email-not-configured` | Email settings missing | `SMTP_*`, `REPORT_SENDER`; meanwhile download `/api/report?format=xlsx` |
+| 502 | `mail-server` | The mail server refused | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, the mail route |
+| 500 | `configuration` | A setting is missing or invalid, or the rules can't be loaded | The setting named in `error` |
+| 500 | `storage-not-found` | The export container doesn't exist | `EXPORTS_ACCOUNT_URL`, `EXPORTS_CONTAINER` |
+| 500 | `storage-access` | Access refused (HTTP 403) | The app identity's Storage Blob Data Reader role; the storage firewall |
+| 500 | `identity` | The managed identity couldn't sign in | Settings > Identity (system-assigned: On) |
+| 503 | `storage-network` | The storage account can't be reached | VNet integration; the storage private endpoint and DNS |
+| 503 | `export-changing` | An export file changed while being read | The export is running: retry in a few minutes |
+| 500 | `export-file` | An export file can't be read | The export's format (CSV or Parquet, FOCUS); run it again |
+| 502 | `storage` | Another error from Azure Storage | The status and code in `error` |
+| 500 | `unexpected` | Anything else | Application Insights > exceptions (full details) |
+
 ## Change things without code (Function App settings; full list in docs/email.md)
 
 | To change | Setting |
