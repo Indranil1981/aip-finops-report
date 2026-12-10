@@ -16,10 +16,7 @@ import json
 import azure.functions as func
 
 from chargeback import tls
-
-tls.trust_company_proxy()   # before any outbound call: trust Zscaler's certificate (api/certs), see chargeback/tls.py
-
-from report import endpoints  # noqa: E402 - after the certificate set-up
+from report import endpoints
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
@@ -35,21 +32,37 @@ def _http(r: endpoints.Response) -> func.HttpResponse:
     return func.HttpResponse(r.body, status_code=r.status, mimetype=r.mimetype, headers=r.headers)
 
 
+def _no_bundle() -> func.HttpResponse:
+    """The run stops when the CA bundle can't be created (as in DSP); the reason is in the log."""
+    return func.HttpResponse(json.dumps({"error": f"The custom CA bundle couldn't be created ({tls.STATUS['error']}).",
+                                         "kind": "certificate"}), status_code=500, mimetype="application/json")
+
+
 @app.timer_trigger(schedule="%REPORT_SCHEDULE%", arg_name="timer", run_on_startup=False, use_monitor=True)
 def scheduled_report(timer: func.TimerRequest) -> None:
+    if tls.use_ca_bundle() is None:      # as in DSP: logged, and the run stops
+        return
     endpoints.scheduled(past_due=timer.past_due)
 
 
 @app.route(route="send", methods=["POST"])
 def send_now(req: func.HttpRequest) -> func.HttpResponse:
+    if tls.use_ca_bundle() is None:
+        return _no_bundle()
     return _http(endpoints.send(dict(req.params), _body(req)))
 
 
 @app.route(route="report", methods=["GET", "POST"])
 def report(req: func.HttpRequest) -> func.HttpResponse:
+    if tls.use_ca_bundle() is None:
+        return _no_bundle()
     return _http(endpoints.report(dict(req.params), _body(req)))
 
 
 @app.route(route="health", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
 def health(req: func.HttpRequest) -> func.HttpResponse:
-    return func.HttpResponse(json.dumps({"status": "ok"}), mimetype="application/json")
+    # extraCertificates: company certificates the code can see (uploaded in /var/ssl/certs, shipped in api/certs)
+    body = {"status": "ok", "extraCertificates": tls.company_certificates()}
+    if tls.STATUS["error"]:
+        body["certificateError"] = tls.STATUS["error"]
+    return func.HttpResponse(json.dumps(body), mimetype="application/json")

@@ -136,6 +136,23 @@ class GenerateWithFailures(unittest.TestCase):
         self.assertTrue(self.generate(LocalStore(self.tmp)).report["reconciles"])
 
 
+
+class UsageCollectionFailure(unittest.TestCase):
+    def test_a_failed_collection_gives_a_short_note_and_logs_details(self):
+        from datetime import date
+        tmp = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, tmp)
+        subprocess.run([sys.executable, str(ROOT / "tools" / "make_sample_export.py"), "--out", tmp, "--month", "2026-11"],
+                       check=True, capture_output=True)
+        def broken(settings, period):
+            raise ServiceRequestError("[SSL: CERTIFICATE_VERIFY_FAILED] long\nmulti-line {json}")
+        with self.assertLogs("aip.finops.report", "WARNING") as logs:
+            res = service.generate(LocalStore(tmp), Settings(exports_prefix="aip"), Rules.load(RULES), "2026-11",
+                                   today=date(2026, 12, 9), usage_collector=broken)
+        note = next(w for w in res.report["warnings"] if w.startswith("Measured usage"))
+        self.assertEqual(note, "Measured usage not collected (the company proxy's certificate isn't trusted; add it to api/certs); "
+                               "shared costs split by the agreed rule.")
+        self.assertTrue(any("CERTIFICATE_VERIFY_FAILED" in line for line in logs.output))
+
 class Configuration(unittest.TestCase):
     def test_missing_or_invalid_settings_are_named(self):
         base = {"EXPORTS_ACCOUNT_URL": "https://acct.blob.core.windows.net", "RULES_PATH": str(RULES)}

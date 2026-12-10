@@ -97,10 +97,13 @@ class Wiring(unittest.TestCase):
             return f
         function_app.endpoints.send, function_app.endpoints.report = fake("send"), fake("report")
         function_app.endpoints.scheduled = lambda past_due=False: self.calls.append(("scheduled", past_due))
+        self._use = function_app.tls.use_ca_bundle
+        function_app.tls.use_ca_bundle = lambda: self.calls.append(("bundle",)) or "/tmp/ca-bundle.pem"
 
     def tearDown(self):
         function_app.endpoints.send, function_app.endpoints.report, function_app.endpoints.scheduled = \
             self._send, self._report, self._sched
+        function_app.tls.use_ca_bundle = self._use
 
     def test_functions_and_triggers(self):
         self.assertEqual(set(self.reg), {"scheduled_report", "send_now", "report", "health"})
@@ -120,7 +123,22 @@ class Wiring(unittest.TestCase):
         self.assertEqual(self.calls[-1][1], ({"format": "xlsx"}, {}))               # empty body tolerated
         function_app.scheduled_report(fa.TimerRequest(past_due=True))
         self.assertEqual(self.calls[-1], ("scheduled", True))
-        self.assertEqual(json.loads(function_app.health(fa.HttpRequest("GET", "/api/health")).get_body()), {"status": "ok"})
+        body = json.loads(function_app.health(fa.HttpRequest("GET", "/api/health")).get_body())
+        self.assertEqual(body["status"], "ok")
+        self.assertIsInstance(body["extraCertificates"], int)          # company certificates the code can see
+        bundles = [c for c in self.calls if c == ("bundle",)]
+        self.assertEqual(len(bundles), 3)                               # built before each of the three runs, as in DSP
+
+    def test_a_run_stops_when_the_bundle_cannot_be_created(self):
+        """As in DSP: the error is logged by tls, and the function stops before doing any work."""
+        fa = sys.modules["azure.functions"]
+        function_app.tls.use_ca_bundle = lambda: None
+        r = function_app.report(fa.HttpRequest("GET", "/api/report"))
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(json.loads(r.get_body())["kind"], "certificate")
+        self.assertEqual(function_app.send_now(fa.HttpRequest("POST", "/api/send")).status_code, 500)
+        self.assertIsNone(function_app.scheduled_report(fa.TimerRequest(past_due=False)))
+        self.assertEqual(self.calls, [])                                # report, send and the timer never ran
 
 
 if __name__ == "__main__":

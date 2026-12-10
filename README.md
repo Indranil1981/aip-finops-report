@@ -68,10 +68,12 @@ same package locally (`dist/`).
 ## The company proxy's certificate (Zscaler)
 
 The app's outbound HTTPS (Azure Monitor, Log Analytics, the mail server) passes through Zscaler, which inspects TLS
-with its own certificate. Put Zscaler's root certificate in `api/certs/` (`.pem`, `.crt` or `.cer`; it's public, not a
-secret). At start-up, `chargeback/tls.py` adds it to the standard public certificates and points `SSL_CERT_FILE` and
-`REQUESTS_CA_BUNDLE` at the result, as in the platform's DSP Function App. Without it, measured usage falls back to the
-agreed rule with a certificate warning, and email through the proxy fails.
+with its own certificate. As in the platform's DSP Function App, the report, send and scheduled functions build
+`/tmp/ca-bundle.pem` at the start of each run (`chargeback/tls.py`): the system's certificates (`/usr/lib/ssl/cert.pem`)
+plus the company certificates, then point `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. If the bundle can't be
+created, the error is logged and the run stops. Company certificates come from `api/certs/` (shipped with the code) and
+`/var/ssl/certs/` (uploaded to the Function App, "Accessible to app code"); each is added as PEM, since OpenSSL ignores
+raw DER in a bundle. `/api/health` shows how many the code can see (`extraCertificates`).
 
 ## When something fails: the answers
 

@@ -45,8 +45,12 @@ def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, 
     if usage is None and usage_collector is not None:
         try:
             usage, notes = usage_collector(settings, period)
-        except Exception as exc:  # the report still runs, with the agreed rule
-            usage, notes = {}, [f"Measured usage not collected ({exc}); shared costs split by the agreed rule."]
+        except Exception as exc:  # the report still runs, with the agreed rule; details go to the log
+            from chargeback.usage import short_reason
+            usage, notes = {}, [f"Measured usage not collected ({short_reason(exc)}); shared costs split by the agreed rule."]
+            import logging
+            logging.getLogger("aip.finops.report").warning("measured usage not collected (%s): %s",
+                                                           type(exc).__name__, exc, exc_info=exc)
     rep = build_report(rows, rules, period, usage or {})
     rep["warnings"].extend(notes)
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
