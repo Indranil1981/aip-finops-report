@@ -7,12 +7,14 @@ file, one pipeline per purpose, shared stage templates, and scripts.
 devops/pipelines/
 ├── finops/
 │   ├── finops-config.yml       settings (agent pool, service connection, names); none are secrets
-│   ├── deploy-finops-dev.yml   release pipeline: tests, package, publish to DEV (on merge into main)
+│   ├── deploy-finops-dev.yml   release pipeline for DEV: tests, package, publish (on merge into main)
+│   ├── deploy-finops-qa.yml    release pipeline for QA: the same, started manually, from main only
+│   ├── deploy-finops-prod.yml  release pipeline for PROD: the same, started manually, from main only
 │   └── test-finops.yml         pull request validation: runs the tests
 ├── templates/
 │   ├── test-template.yml       stage: run the automated tests (Microsoft-hosted ubuntu-latest)
 │   ├── build-template.yml      stage: build the Function App's code package
-│   └── deployment-template.yml stage: publish to the Function App after approval, then check it answers
+│   └── deployment-template.yml stage: publish to an environment's Function App after approval, then check it
 └── scripts/
     └── check-deployment.sh     the health check after a release
 ```
@@ -22,7 +24,9 @@ devops/pipelines/
 | When | Pipeline | Stages |
 |---|---|---|
 | A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Test |
-| A merge into `main` | `deploy-finops-dev.yml` | Test, Build, then Release: after the `DEV` environment's approval, publish the package to `func-azeu-aip-finops-dev` and check `GET /api/health` |
+| A merge into `main` | `deploy-finops-dev.yml` | Test, Build, then Release to DEV: after the `DEV` environment's approval, publish the package to `func-azeu-aip-finops-dev` and check `GET /api/health` |
+| Started manually, from `main` | `deploy-finops-qa.yml` | Test, Build, then Release to QA, after the `QA` environment's approval (Alex) |
+| Started manually, from `main` | `deploy-finops-prod.yml` | Test, Build, then Release to PROD, after the `PROD` environment's approval (Alex) |
 
 ## How it fits Infineum's network
 
@@ -64,6 +68,38 @@ devops/pipelines/
   the platform team how their pool is set up.
 - If the build reports that no matching package was found, a package has no ready-built version for Python 3.11 on
   Linux: check `api/requirements.txt`.
+
+## QA and PROD
+
+As in the platform's other pipelines (for example `aip-acc-tender-response`), each environment has its own pipeline:
+QA and PROD are not promoted automatically from DEV. A person starts `deploy-finops-qa.yml` or `deploy-finops-prod.yml`
+on `main`; it runs the tests, builds the package on that environment's pool, and releases it after Alex approves (the
+approvals are checks on the Azure DevOps environments, not in the code). Neither releases from any other branch. The
+builds are reproducible: every package version is pinned in `api/requirements.txt`.
+
+Their settings are in `finops-config.yml` (`QA_…`, `PROD_…`). The pool, resource group, service connection and Function
+App names are `TODO-…` placeholders until Infra confirms them (the platform's QA and PROD resources may sit in the DnA
+DSP spoke, as ACC's do: for example `POOL-DSP-QA`, `RG-AZEU-DnA-Spoke-DSP-QA`). Until then, a QA or PROD run stops at
+once, naming the pool it can't find. To set up an environment:
+
+1. **Infra (Terraform):** the resources as for DEV: Function App (Flex Consumption, Python 3.11, system-assigned
+   identity, public network access disabled, private endpoint), its storage account with the `exports` container and
+   the Cost Management export, Application Insights, the identity's roles (storage, Monitoring Reader, Log Analytics
+   Reader, Key Vault Secrets User), the app settings (as in DEV, with that environment's values), a pool with private
+   access to the Function App, and the service connection (the custom publishing role on the resource group, plus
+   Reader).
+2. **The code:** replace that environment's `TODO-…` values in `finops-config.yml`, through a pull request.
+3. **Azure DevOps (project administrator):** the environment (`QA` or `PROD`) with **Approvals and checks**: an
+   **Approvals** check (Alex), and for PROD a **Branch control** check allowing only `refs/heads/main`. Then
+   **Pipelines** > **New pipeline** > Azure Repos Git > `aip-finops-report` > **Existing Azure Pipelines YAML file** >
+   `devops/pipelines/finops/deploy-finops-qa.yml` (or `-prod.yml`) > **Save** (not Run), and rename it (for example
+   `aip-finops-report-qa`). On the first run, permit the pipeline to use the pool, the service connection and the
+   environment.
+
+ACC's pipelines also run a security-gating stage before the build; it can be added here once its template is agreed.
+
+Before merging the feature branch into `main`, remove the temporary feature-branch entry from the DEV release's
+condition in `deploy-finops-dev.yml`.
 
 ## Build the package locally
 

@@ -173,5 +173,103 @@ class HealthCheckScript(unittest.TestCase):
 
 
 
+
+def expand_stages(pipeline_path):
+    """Expands the pipeline's stage templates as Azure DevOps does: ${{ parameters.X }} replaced by the values passed."""
+    doc = yaml.safe_load(pipeline_path.read_text())
+    stages = []
+    for call in doc["stages"]:
+        text = (pipeline_path.parent / call["template"]).resolve().read_text()
+        for name, value in call.get("parameters", {}).items():
+            text = text.replace("${{ parameters.%s }}" % name, str(value))
+        stages += yaml.safe_load(text)["stages"]
+    return stages
+
+
+def evaluate(expr, branch, variables, dependencies_succeeded):
+    """Evaluates the stage-condition expressions used here: and(), in(), eq(), succeeded(), variables['X']."""
+    expr = expr.strip()
+    if expr == "succeeded()":
+        return dependencies_succeeded
+    if expr.startswith("variables["):
+        key = expr[len("variables['"):-2]
+        return branch if key == "Build.SourceBranch" else variables.get(key, "")
+    if expr.startswith("'"):
+        return expr.strip("'")
+    name, inner = expr.split("(", 1)
+    args, depth, cur = [], 0, ""
+    for ch in inner[:-1]:
+        if ch == "," and depth == 0:
+            args.append(cur); cur = ""
+            continue
+        depth += ch == "(" or ch == "["
+        depth -= ch == ")" or ch == "]"
+        cur += ch
+    args.append(cur)
+    vals = [evaluate(a, branch, variables, dependencies_succeeded) for a in args]
+    if name == "and":
+        return all(vals)
+    if name == "eq":
+        return str(vals[0]).lower() == str(vals[1]).lower()
+    if name == "in":
+        return str(vals[0]).lower() in [str(v).lower() for v in vals[1:]]
+    raise ValueError(name)
+
+
+class ReleasePipelines(unittest.TestCase):
+    """One pipeline per environment, as the platform's other pipelines: DEV on merge into main; QA and PROD started
+    manually, releasing from main only. Each runs Test, Build and Release with its own environment's settings."""
+
+    def setUp(self):
+        self.config = yaml.safe_load((PIPES / "finops" / "finops-config.yml").read_text())["variables"]
+
+    def pipeline(self, env):
+        path = PIPES / "finops" / f"deploy-finops-{env.lower()}.yml"
+        return yaml.safe_load(path.read_text()), {s["stage"]: s for s in expand_stages(path)}
+
+    def test_dev_on_merge_qa_and_prod_manual(self):
+        dev, _ = self.pipeline("DEV")
+        self.assertEqual(dev["trigger"]["branches"]["include"], ["main"])
+        for env in ("QA", "PROD"):
+            doc, _ = self.pipeline(env)
+            self.assertEqual((doc["trigger"], doc["pr"]), ("none", "none"), env)    # no automatic promotion
+
+    def test_each_pipeline_tests_builds_and_releases_its_own_environment(self):
+        for env in ("DEV", "QA", "PROD"):
+            _, stages = self.pipeline(env)
+            self.assertEqual(list(stages), ["Test", "Build", "Release"], env)
+            self.assertEqual(stages["Build"]["jobs"][0]["pool"]["name"], f"$({env}_ACA_POOL)", env)
+            release = stages["Release"]
+            self.assertEqual(release["displayName"], f"Release to {env}")
+            job = release["jobs"][0]
+            self.assertEqual(job["environment"], f"$({env}_DEPLOYMENT_ENVIRONMENT)")    # its own approvals
+            self.assertEqual(job["pool"]["name"], f"$({env}_ACA_POOL)")
+            text = yaml.safe_dump(job)
+            for key in ("ADO_SERVICE_CONNECTION", "RESOURCE_GROUP", "FUNCTION_APP_NAME"):
+                self.assertIn(f"$({env}_{key})", text, f"{env} {key}")
+                other = {"DEV", "QA", "PROD"} - {env}
+                self.assertFalse(any(f"$({o}_" in text for o in other), f"{env} uses another environment's settings")
+
+    def test_each_environment_has_its_settings(self):
+        for env in ("DEV", "QA", "PROD"):
+            for key in ("ACA_POOL", "RESOURCE_GROUP", "ADO_SERVICE_CONNECTION", "FUNCTION_APP_NAME", "DEPLOYMENT_ENVIRONMENT"):
+                self.assertTrue(self.config[f"{env}_{key}"], f"{env}_{key}")
+        self.assertEqual(self.config["DEV_ADO_SERVICE_CONNECTION"], "SP-AZ-AIP-FINOPS-DEV")
+        self.assertEqual((self.config["QA_DEPLOYMENT_ENVIRONMENT"], self.config["PROD_DEPLOYMENT_ENVIRONMENT"]), ("QA", "PROD"))
+
+    def runs(self, env, branch):
+        _, stages = self.pipeline(env)
+        return evaluate(stages["Release"]["condition"], f"refs/heads/{branch}", {}, True)
+
+    def test_which_branches_may_release(self):
+        self.assertTrue(self.runs("DEV", "main"))
+        self.assertTrue(self.runs("DEV", "feature/pipeline-trigger-and-test-deps"))     # temporary, for testing
+        self.assertFalse(self.runs("DEV", "feature/other"))
+        for env in ("QA", "PROD"):
+            self.assertTrue(self.runs(env, "main"), env)
+            self.assertFalse(self.runs(env, "feature/pipeline-trigger-and-test-deps"), env)   # never from a branch
+        _, stages = self.pipeline("PROD")
+        self.assertFalse(evaluate(stages["Release"]["condition"], "refs/heads/main", {}, False))  # Build must succeed
+
 if __name__ == "__main__":
     unittest.main()

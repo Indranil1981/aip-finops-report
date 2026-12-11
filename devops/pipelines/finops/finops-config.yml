@@ -1,23 +1,20 @@
 variables:
-  # Python version used to test and package the code. Must match the Function App's runtime (3.11).
+  # Python version used to test and package the code. Must match the Function Apps' runtime (3.11).
   PYTHON_VERSION: '3.11'
 
 
-  ### DEV environment
+  ### DEV environment (deploy-finops-dev.yml: runs on each merge into main)
 
   # Self-hosted agent pool of virtual machines used by the build and release stages (the tests run on ubuntu-latest).
   # The Function App is network-restricted (public network access disabled): this pool has private network access
-  # to it, and its machines already trust the company proxy (Zscaler), as for the platform's other Function Apps.
-  # The pool is deallocated after 30 minutes of inactivity: a first job may wait a few minutes for a machine.
+  # to it. The pool is deallocated after 30 minutes of inactivity: a first job may wait a few minutes for a machine.
   DEV_ACA_POOL: POOL-AIP-DEV
 
   # Resource Group of the FinOps report
   DEV_RESOURCE_GROUP: RG-AZEU-AIP-FINOPS-DEV
 
-  # this service principal is used to publish the code from the devops pipeline. It needs:
-  #  - Website Contributor on the Function App func-azeu-aip-finops-dev
-  # To confirm with Infra: reuse SP-AZ-AIP-ACC-DEV (with that role added), or a FinOps-only service connection.
-  DEV_ADO_SERVICE_CONNECTION: SP-AZ-AIP-ACC-DEV
+  # Service connection used to publish the code (a custom publishing role on the resource group, plus Reader)
+  DEV_ADO_SERVICE_CONNECTION: SP-AZ-AIP-FINOPS-DEV
 
   # Function App that builds, schedules and emails the report
   DEV_FUNCTION_APP_NAME: func-azeu-aip-finops-dev
@@ -26,4 +23,40 @@ variables:
   DEV_DEPLOYMENT_ENVIRONMENT: DEV
 
 
-  ### QA and PROD environments: to add when the report goes beyond DEV (same variables, QA_ and PROD_ prefixes).
+  ### QA environment (deploy-finops-qa.yml: started manually, from main; approval: Alex)
+  # TODO: the TODO- values below, from Infra, once the QA resources exist. Until then a QA run stops at once,
+  # naming the pool it can't find: nothing can be released to a wrong resource.
+
+  # Self-hosted agent pool with private network access to the QA Function App (see DEV)
+  QA_ACA_POOL: TODO-QA-POOL
+
+  # Resource Group related variables
+  QA_RESOURCE_GROUP: TODO-QA-RESOURCE-GROUP
+
+  # service principal used from the devops pipeline (see DEV)
+  QA_ADO_SERVICE_CONNECTION: TODO-QA-SERVICE-CONNECTION
+
+  # Function App of the FinOps report in QA
+  QA_FUNCTION_APP_NAME: TODO-QA-FUNCTION-APP
+
+  # the devops deployment environment to use (holds the approval check: Alex)
+  QA_DEPLOYMENT_ENVIRONMENT: QA
+
+
+  ### PROD environment (deploy-finops-prod.yml: started manually, from main; approval: Alex)
+  # TODO: the TODO- values below, from Infra, once the PROD resources exist (as for QA).
+
+  # Self-hosted agent pool with private network access to the PROD Function App (see DEV)
+  PROD_ACA_POOL: TODO-PROD-POOL
+
+  # Resource Group related variables
+  PROD_RESOURCE_GROUP: TODO-PROD-RESOURCE-GROUP
+
+  # service principal used from the devops pipeline (see DEV)
+  PROD_ADO_SERVICE_CONNECTION: TODO-PROD-SERVICE-CONNECTION
+
+  # Function App of the FinOps report in PROD
+  PROD_FUNCTION_APP_NAME: TODO-PROD-FUNCTION-APP
+
+  # the devops deployment environment to use (holds the approval check: Alex, plus branch control: main only)
+  PROD_DEPLOYMENT_ENVIRONMENT: PROD

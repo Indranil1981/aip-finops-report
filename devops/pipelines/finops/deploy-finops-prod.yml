@@ -1,0 +1,31 @@
+# Release pipeline for the FinOps report in PROD, as the platform's other pipelines (one pipeline per environment):
+# started manually, it runs the tests, builds the code package and, from main only and after the PROD environment's
+# approval (Alex), publishes it to the PROD Function App and checks it answers. No automatic promotion from DEV.
+# The PROD environment should also have a Branch control check allowing only refs/heads/main.
+trigger: none
+pr: none
+
+variables:
+  - template: finops-config.yml
+  - name: System.Debug
+    value: "false" # true for debugging
+
+stages:
+  - template: ../templates/test-template.yml
+    parameters:
+      PYTHON_VERSION: $(PYTHON_VERSION)
+
+  - template: ../templates/build-template.yml
+    parameters:
+      ACA_POOL: $(PROD_ACA_POOL)
+      PYTHON_VERSION: $(PYTHON_VERSION)
+
+  - template: ../templates/deployment-template.yml
+    parameters:
+      STAGE_DISPLAY_NAME: Release to PROD
+      CONDITION: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+      DEPLOYMENT_ENVIRONMENT: $(PROD_DEPLOYMENT_ENVIRONMENT)
+      ACA_POOL: $(PROD_ACA_POOL)
+      ADO_SERVICE_CONNECTION: $(PROD_ADO_SERVICE_CONNECTION)
+      RESOURCE_GROUP: $(PROD_RESOURCE_GROUP)
+      FUNCTION_APP_NAME: $(PROD_FUNCTION_APP_NAME)

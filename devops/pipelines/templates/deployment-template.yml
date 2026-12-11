@@ -1,9 +1,15 @@
 # Stage template: after the environment's approval, publish the code package to the Function App and check it answers.
-# Runs only on the main branch, on the self-hosted pool (the Function App only accepts private traffic). Publishing
+# Used by each environment's pipeline (DEV, QA, PROD) with that environment's settings; the pipeline gives the stage's
+# display name and its condition (which branches may release). Runs on a self-hosted pool with private access to that
+# environment's Function App (the Function Apps only accept private traffic). Publishing
 # follows the platform's Function App pipelines: Azure Functions Core Tools, "func azure functionapp publish
 # --no-build", with the Azure CLI's zip upload as a fallback where Core Tools isn't installed.
 # "deployment:" and "deploy:" are fixed Azure Pipelines keywords for an approval-gated job.
 parameters:
+  - name: STAGE_DISPLAY_NAME       # Release to DEV, Release to QA, Release to PROD
+    type: string
+  - name: CONDITION                # which branches may release (QA and PROD: main only)
+    type: string
   - name: DEPLOYMENT_ENVIRONMENT
     type: string
   - name: ACA_POOL
@@ -17,9 +23,9 @@ parameters:
 
 stages:
   - stage: Release
-    displayName: Release to the Function App
+    displayName: ${{ parameters.STAGE_DISPLAY_NAME }}
     dependsOn: Build
-    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    condition: ${{ parameters.CONDITION }}
     jobs:
       - deployment: release
         displayName: Publish to the Function App

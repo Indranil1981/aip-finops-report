@@ -1,5 +1,6 @@
 # Release pipeline for the FinOps report in DEV: on each merge into main, run the tests, build the code package,
 # and (after the DEV environment's approval) publish it to the Function App and check it answers.
+# QA and PROD have their own pipelines, started manually (deploy-finops-qa.yml, deploy-finops-prod.yml).
 trigger:
   branches:
     include:
@@ -28,6 +29,9 @@ stages:
 
   - template: ../templates/deployment-template.yml
     parameters:
+      STAGE_DISPLAY_NAME: Release to DEV
+      # TEMPORARY: the feature branch also releases to DEV while it's being tested; remove it before merging into main
+      CONDITION: and(succeeded(), in(variables['Build.SourceBranch'], 'refs/heads/main', 'refs/heads/feature/pipeline-trigger-and-test-deps'))
       DEPLOYMENT_ENVIRONMENT: $(DEV_DEPLOYMENT_ENVIRONMENT)
       ACA_POOL: $(DEV_ACA_POOL)
       ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)
