@@ -177,6 +177,8 @@ class CollectNotes(unittest.TestCase):
         )  # details in the log
 
     def test_each_usual_cause_gets_a_plain_reason(self):
+        from chargeback import tls
+
         cases = [
             (
                 ServiceRequestError(
@@ -198,7 +200,9 @@ class CollectNotes(unittest.TestCase):
             (KeyError("x"), "(KeyError)"),
         ]
         for exc, words in cases:
-            _, notes, _ = self.run_collect(logs_error=exc)
+            # as without a certificate in api/certs (another test may have loaded one)
+            with mock.patch.dict(tls.STATUS, {"extraCertificates": 0}):
+                _, notes, _ = self.run_collect(logs_error=exc)
             self.assertIn(
                 words,
                 next(n for n in notes if n.startswith("Log Analytics")),
