@@ -29,6 +29,7 @@ class CostRow:
     resource_group: str
     charge_category: str
     tags: dict  # keys lower-cased; values stripped
+    day: str = ""  # YYYY-MM-DD, from ChargePeriodStart (when the export gives it)
 
 
 def parse_tags(raw) -> dict:
@@ -70,6 +71,7 @@ def to_row(rec: dict, cost_column: str) -> CostRow | None:
         return None
     return CostRow(
         period=start[:7],
+        day=start[:10] if len(start) >= 10 else "",
         cost=_num(rec.get(cost_column)),
         currency=str(rec.get("BillingCurrency") or ""),
         subscription_id=_subscription(rec.get("SubAccountId")),

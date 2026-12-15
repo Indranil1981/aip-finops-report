@@ -301,6 +301,17 @@ def build_message(
             )
     elif warnings:
         text += ["", f"Notes: {len(warnings)}, listed in the workbook's Notes sheet."]
+    extra = [
+        (
+            len(rep.get("tagFindings", [])),
+            "tag finding(s) against the tagging standard",
+        ),
+        (len(rep.get("policy", [])), "policy note(s)"),
+        (len(rep.get("openDecisions", [])), "open decision(s)"),
+    ]
+    extra = [f"{n} {what}" for n, what in extra if n]
+    if extra:
+        text += ["", "Also in the Notes sheet: " + ", ".join(extra) + "."]
     text += ["", attachment_line]
     if settings.footer:
         text += ["", settings.footer]

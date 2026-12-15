@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from .config import (
     PLATFORM_BASELINE,
@@ -26,27 +26,248 @@ from .config import (
     SHARED_TARGET,
     Rules,
 )
+from .environments import ALIASES, name_environment
 from .focus import CostRow
 
 ROUND = 2
-NO_AGENT = "(shared by agents)"
+NO_AGENT = "(not agent-specific)"  # a use case's resources without an agentid tag
+NO_AGENTS = "(no agents)"  # a use case none of whose resources carries an agentid tag
+NO_WORKLOAD = "(no workloadid)"
 FOUNDRY_TYPE = "microsoft.cognitiveservices/accounts"
+
+
+def _list_names(values, limit: int = 3) -> str:
+    ranked = sorted(values)
+    more = f", and {len(ranked) - limit} more" if len(ranked) > limit else ""
+    return ", ".join(ranked[:limit]) + more
+
+
+_MANAGEDBY = re.compile(r"^[a-z0-9-]+:[A-Za-z0-9._/-]+$")
+
+
+def _check_tags(row, tags: dict, std: dict, findings, today: date) -> None:
+    """Checks one cost row's tags against the tagging standard (rules.json tagStandard): values outside the allowed
+    lists, tags that contradict each other, a missing or past expiry date. Findings are called out, never fixed."""
+    if not std:
+        return
+    name = row.resource_name or row.resource_id or "(no resource)"
+
+    def add(kind, tag, value):
+        f = findings[(kind, tag, value)]
+        f["cost"] += row.cost
+        f["resources"].add(name)
+
+    allowed = std.get("allowedValues", {})
+    for tag, values in allowed.items():
+        v = (tags.get(tag) or "").strip()
+        if v and v.lower() not in values:
+            add("value", tag, v)
+        elif v and v != v.lower():
+            add("case", tag, v)
+    registered = set(std.get("registeredUseCases", []))
+    w = (tags.get("workloadid") or "").strip().lower()
+    if w and registered and w not in registered and w != PLATFORM_SHARED:
+        add("value", "workloadid", w)
+    agent = (tags.get("agentid") or "").strip().lower()
+    if agent and w in registered:
+        agents = std.get("agents", {}).get(w)
+        if not agents or agent not in agents:
+            add("agent", "agentid", f"{agent}|{w}")
+    cc = (tags.get("costcenter") or "").strip()
+    platform_cc = std.get("platformCostCenter", "")
+    if w == PLATFORM_SHARED and platform_cc and cc and cc != platform_cc:
+        add("platform-cc", "costcenter", cc)
+    shared = (tags.get("sharedresource") or "").strip().lower()
+    if w == PLATFORM_SHARED and shared == "false":
+        add("shared-flag", "sharedresource", "false|platform-shared")
+    elif w and w != PLATFORM_SHARED and shared == "true":
+        add("shared-flag", "sharedresource", f"true|{w}")
+    model = (tags.get("chargebackmodel") or "").strip()
+    if model and w and w != PLATFORM_SHARED:
+        add("model-on-use-case", "chargebackmodel", f"{model}|{w}")
+    env_tag = (tags.get("environment") or "").strip().lower()
+    from_name = name_environment(row)
+    if env_tag and from_name and ALIASES.get(env_tag, env_tag) != from_name:
+        add("env-name", "environment", f"{env_tag}|{from_name}")
+    expiry = (tags.get("expirydate") or "").strip()
+    needs = std.get("expiryRequiredFor", {})
+    lifecycle = (tags.get("lifecyclestatus") or "").strip().lower()
+    if not expiry and (
+        lifecycle in needs.get("lifecyclestatus", [])
+        or env_tag in needs.get("environment", [])
+    ):
+        add(
+            "expiry-missing",
+            "expirydate",
+            lifecycle if lifecycle in needs.get("lifecyclestatus", []) else env_tag,
+        )
+    elif expiry:
+        try:
+            when = date.fromisoformat(expiry)
+        except ValueError:
+            when = None
+        if when is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry):
+            add("expiry-format", "expirydate", expiry)
+        elif when < today and row.cost:
+            add("expired", "expirydate", expiry)
+    owner = (tags.get("owner") or "").strip()
+    if owner and ("@" not in owner or owner != owner.lower()):
+        add("owner", "owner", owner)
+    managed = (tags.get("managedby") or "").strip()
+    if managed and managed.lower() != "manual" and not _MANAGEDBY.match(managed):
+        add("managedby", "managedby", managed)
+
+
+def _tag_messages(findings: dict, std: dict) -> list:
+    """One plain line per finding, largest cost first, naming the standard's section and the resources."""
+    version, sections, allowed = (
+        std.get("version", ""),
+        std.get("sections", {}),
+        std.get("allowedValues", {}),
+    )
+    use_cases = list(std.get("registeredUseCases", [])) + [PLATFORM_SHARED]
+    out = []
+    for (kind, tag, value), f in sorted(
+        findings.items(), key=lambda kv: (-abs(kv[1]["cost"]), kv[0])
+    ):
+        where = f"tagging standard {version}, section {sections.get(tag, '4')}"
+        on = f"{_r(f['cost']):.2f} on {len(f['resources'])} resource(s): {_list_names(f['resources'])}"
+        if kind == "value":
+            values = use_cases if tag == "workloadid" else allowed.get(tag, [])
+            out.append(
+                f"Tag {tag} = '{value}' isn't an allowed value ({where}: {', '.join(values)}). {on}."
+            )
+        elif kind == "case":
+            out.append(f"Tag {tag} = '{value}' should be lower case ({where}). {on}.")
+        elif kind == "agent":
+            agent, w = value.split("|")
+            known = ", ".join(std.get("agents", {}).get(w, [])) or "none registered"
+            out.append(
+                f"Tag agentid = '{agent}' isn't an agent of use case '{w}' ({where}: {known}). {on}."
+            )
+        elif kind == "platform-cc":
+            out.append(
+                f"Platform resources (workloadid platform-shared) carry costcenter '{value}'; the {where} requires "
+                f"{std.get('platformCostCenter')}. {on}."
+            )
+        elif kind == "shared-flag":
+            flag, w = value.split("|")
+            out.append(
+                f"Tag sharedresource = '{flag}' contradicts workloadid '{w}' ({where}: platform-shared resources "
+                f"are shared, a use case's are not). {on}."
+            )
+        elif kind == "model-on-use-case":
+            model, w = value.split("|")
+            out.append(
+                f"Tag chargebackmodel = '{model}' is set on use case '{w}'; it applies only to platform-shared "
+                f"resources ({where}). {on}."
+            )
+        elif kind == "env-name":
+            env_tag, from_name = value.split("|")
+            out.append(
+                f"Tag environment = '{env_tag}' contradicts the resource name, which ends in -{from_name} "
+                f"(tagging standard {version}, section {sections.get('environment', '4.4')}). {on}."
+            )
+        elif kind == "expiry-missing":
+            out.append(
+                f"No expirydate, which is required for '{value}' resources ({where}). {on}."
+            )
+        elif kind == "expiry-format":
+            out.append(
+                f"Tag expirydate = '{value}' isn't a date in YYYY-MM-DD form ({where}). {on}."
+            )
+        elif kind == "expired":
+            out.append(
+                f"Expiry date {value} has passed, but the resource is still costing ({where}). {on}."
+            )
+        elif kind == "owner":
+            out.append(
+                f"Tag owner = '{value}' isn't a lower-case email address ({where}). {on}."
+            )
+        elif kind == "managedby":
+            out.append(
+                f"Tag managedby = '{value}' isn't <tool>:<repository> or manual ({where}). {on}."
+            )
+    return out
+
+
+def _apportion(values: list, target: float, step: float = 0.01) -> list:
+    """Rounds each value to the step so the rounded values add up exactly to the target (largest-remainder method):
+    each value is rounded to the nearest step, then the steps still missing go one by one to the values rounding moved
+    furthest from their exact amount. Each result stays within one step of its exact value."""
+    if not values:
+        return []
+    scale = round(1 / step)
+    units = [round(v * scale) for v in values]
+    missing = round(target * scale) - sum(units)
+    # remainders compared to 9 decimals, so floating-point noise never decides a tie: ties go in list order
+    remainder = [round(values[i] * scale - units[i], 9) for i in range(len(values))]
+    order = sorted(
+        range(len(values)), key=lambda i: -remainder[i] if missing > 0 else remainder[i]
+    )
+    i = 0
+    while missing:
+        units[order[i % len(order)]] += 1 if missing > 0 else -1
+        missing += -1 if missing > 0 else 1
+        i += 1
+    return [u / scale for u in units]
+
+
+def _split_rows(
+    d: dict,
+    key_names: tuple,
+    targets: dict,
+    group_of=lambda k: None,
+    keep_zero: bool = True,
+) -> list:
+    """The rows of d, rounded so each group's rows add up exactly to its displayed target (the Summary's figure)."""
+    groups = defaultdict(list)
+    for k, v in d.items():
+        groups[group_of(k)].append((k, v))
+    rows = []
+    for g, items in groups.items():
+        target = targets[g] if g in targets else _r(sum(v for _, v in items))
+        for (k, v), shown in zip(items, _apportion([v for _, v in items], target)):
+            if keep_zero or shown or abs(v) >= 0.005:
+                rows.append(
+                    dict(
+                        zip(key_names, k if isinstance(k, tuple) else (k,)), cost=shown
+                    )
+                )
+    return sorted(rows, key=lambda r: -r["cost"])
+
+
+def _method_parts(cost: float, measured: float, design: float, rule: float) -> list:
+    """The parts of a measured split as percentages of the resource's cost, from exact amounts, adding up to 100.0."""
+    named = [
+        (label, amount)
+        for label, amount in (
+            ("measured", measured),
+            ("shared by design", design),
+            ("rule", rule),
+        )
+        if abs(amount) > 1e-9
+    ]
+    if not cost or not named:
+        return []
+    percents = _apportion([100.0 * amount / cost for _, amount in named], 100.0, 0.1)
+    return [
+        {"label": label, "percent": pct}
+        for (label, _), pct in zip(named, percents)
+        if pct
+    ]
 
 
 def _r(x: float) -> float:
     return round(x + 0.0, ROUND)
 
 
-def _sorted_rows(d: dict, key_names: tuple) -> list:
-    rows = [
-        dict(zip(key_names, k if isinstance(k, tuple) else (k,)), cost=_r(v))
-        for k, v in d.items()
-    ]
-    return sorted(rows, key=lambda r: -r["cost"])
-
-
 def build_report(
-    rows: list[CostRow], rules: Rules, period: str, usage: dict | None = None
+    rows: list[CostRow],
+    rules: Rules,
+    period: str,
+    usage: dict | None = None,
+    today: date | None = None,
 ) -> dict:
     """usage: optional measured usage per shared resource for the period:
     {resource name (case-insensitive): {"signal": "...", "units": {usage key: amount}}}."""
@@ -81,6 +302,22 @@ def build_report(
         float
     )  # (resource name, resource group, service) -> shared-consumption cost
     foundry_attributed = 0.0  # of which charged to a use case through the project tag
+    service_resources = defaultdict(
+        lambda: defaultdict(float)
+    )  # (service, chargebackmodel) -> resource -> cost
+    tag_states = defaultdict(
+        lambda: {
+            "name": "",
+            "tagged": 0.0,
+            "untagged": 0.0,
+            "taggedDays": set(),
+            "untaggedDays": set(),
+        }
+    )  # resource -> cost with and without a workloadid
+    tag_findings = defaultdict(
+        lambda: {"cost": 0.0, "resources": set()}
+    )  # checks against the tagging standard
+    today = today or datetime.now(UTC).date()
 
     for row in rows:
         c = row.cost
@@ -91,6 +328,17 @@ def build_report(
         service = tags.get("service", "").lower() or "(no service tag)"
         environment = tags.get("environment", "").lower() or "(no environment tag)"
         costcenter = tags.get("costcenter", "") or "(no costcenter tag)"
+        _check_tags(row, tags, rules.tag_standard, tag_findings, today)
+        resource_key = (
+            row.resource_id or f"{row.resource_group}/{row.resource_name}"
+        ).lower()
+        if resource_key.strip("/"):
+            state = tag_states[resource_key]
+            state["name"] = state["name"] or row.resource_name or row.resource_id
+            part = "tagged" if workload else "untagged"
+            state[part] += c
+            if getattr(row, "day", ""):
+                state[part + "Days"].add(row.day)
 
         missing = [t for t in rules.mandatory_tags if not tags.get(t)]
         if missing:
@@ -108,6 +356,8 @@ def build_report(
 
         if not workload:
             unattributed += c
+            by_costcenter[costcenter] += c
+            by_environment[(NO_WORKLOAD, environment)] += c
             continue
 
         by_costcenter[costcenter] += c
@@ -123,6 +373,9 @@ def build_report(
                         foundry_total += c
                     baseline += c
                     shared_by_service[(service, PLATFORM_BASELINE)] += c
+                    service_resources[(service, PLATFORM_BASELINE)][
+                        row.resource_name or row.resource_id or "(unnamed)"
+                    ] += c
                     continue
                 if target and target != SHARED_TARGET:
                     agent = tags.get(rules.foundry_agent_tag, "").lower()
@@ -165,6 +418,9 @@ def build_report(
                 baseline += c
                 model = model or "(none)"
             shared_by_service[(service, model)] += c
+            service_resources[(service, model)][
+                row.resource_name or row.resource_id or "(unnamed)"
+            ] += c
             continue
 
         direct[workload] += c
@@ -199,7 +455,7 @@ def build_report(
     unallocated = 0.0
     measured_cost = 0.0
     kept_by_platform = 0.0
-    shared_chargeback = []
+    parts = []  # exact amounts per shared resource; rounded once, below
     for (name, group, svc), cost in sorted(
         pool_by_resource.items(), key=lambda kv: -kv[1]
     ):
@@ -207,6 +463,9 @@ def build_report(
         alloc, agent_alloc, method, signal = _allocate_resource(
             cost, entry, rule_weights, rules, warnings, name
         )
+        users = alloc.pop(
+            "__measured_users__", None
+        )  # use cases with measured usage of this resource
         rule_part = alloc.pop("__rule_part__", 0.0)
         design_part = alloc.pop("__shared_by_design__", 0.0)
         platform_part = alloc.pop("__platform__", 0.0)
@@ -217,36 +476,47 @@ def build_report(
             shares[w] += amount
         left = cost - sum(alloc.values()) - platform_part
         unallocated += left
-        shared_chargeback.append(
+        parts.append(
             {
                 "resource": name,
                 "resourceGroup": group,
                 "service": svc,
-                "cost": _r(cost),
+                "cost": cost,
                 "method": method,
                 "signal": signal,
-                "measuredAmount": _r(measured_part),
-                "sharedByDesignAmount": _r(design_part),
-                "ruleAmount": _r(cost - measured_part - design_part),
-                "keptByPlatform": _r(platform_part),
-                "allocations": [
-                    {"workloadid": w, "amount": _r(a)}
-                    for w, a in sorted(alloc.items(), key=lambda kv: -kv[1])
-                ],
-                "agentAllocations": [
-                    {"workloadid": w, "agentid": ag, "amount": _r(a)}
-                    for (w, ag), a in sorted(agent_alloc.items())
-                ],
-                "unallocated": _r(left),
+                "measured": measured_part,
+                "design": design_part,
+                "platform": platform_part,
+                "alloc": dict(alloc),
+                "agentAlloc": dict(agent_alloc),
+                "left": left,
+                "users": users,
             }
         )
     use_cases = sorted(shares, key=lambda w: -shares[w])
 
-    statement = []
-    for workload in sorted(
+    # ---- displayed figures. Rounded once, here, with the largest-remainder method, so every table adds up exactly to
+    # the figures it makes up. The Summary is the anchor: the other sheets' rows are split to sum to its figures.
+    workloads = sorted(
         set(direct) | set(shares),
         key=lambda w: -(direct.get(w, 0.0) + shares.get(w, 0.0)),
-    ):
+    )
+    total_d, pool_d = _r(total), _r(shared_pool)
+    pool_split = _apportion(
+        [shares.get(w, 0.0) for w in workloads] + [unallocated, kept_by_platform],
+        pool_d,
+    )
+    share_d = dict(zip(workloads, pool_split))
+    unallocated_d, kept_d = pool_split[-2], pool_split[-1]
+    rest_split = _apportion(
+        [direct.get(w, 0.0) for w in workloads] + [baseline, unattributed],
+        total_d - pool_d,
+    )
+    direct_d = dict(zip(workloads, rest_split))
+    baseline_d, unattributed_d = rest_split[-2], rest_split[-1]
+
+    statement = []
+    for workload in workloads:
         cc_counter = cost_centres.get(workload) or Counter()
         cc = cc_counter.most_common(1)[0][0] if cc_counter else ""
         if len(cc_counter) > 1:
@@ -267,24 +537,144 @@ def build_report(
                 "a single value per use case (tagging standard)."
             )
         share = shares.get(workload, 0.0)
+        project = from_project.get(workload, 0.0)
         statement.append(
             {
                 "workloadid": workload,
                 "costcenter": cc,
-                "direct": _r(direct.get(workload, 0.0)),
-                "fromFoundryProject": _r(from_project.get(workload, 0.0)),
-                "sharedShare": _r(share),
+                "direct": direct_d[workload],
+                "fromFoundryProject": direct_d[workload]
+                if abs(project - direct.get(workload, 0.0)) < 0.005
+                else _r(project),
+                "sharedShare": share_d[workload],
                 "sharePercent": _r(100.0 * share / shared_pool) if shared_pool else 0.0,
-                "total": _r(direct.get(workload, 0.0) + share),
+                "total": _r(direct_d[workload] + share_d[workload]),
             }
         )
 
     charged = sum(direct.values()) + sum(shares.values())
     accounted = charged + baseline + unattributed + unallocated + kept_by_platform
-    reconciles = abs(accounted - total) < 0.005 * max(1, len(statement) + 3)
+    shown = (
+        sum(s["total"] for s in statement)
+        + baseline_d
+        + unattributed_d
+        + unallocated_d
+        + kept_d
+    )
+    reconciles = (
+        abs(accounted - total) < 0.005 * max(1, len(statement) + 3)
+        and abs(shown - total_d) < 0.005
+    )
     if not reconciles:  # pragma: no cover - guards against future logic errors
         warnings.append(
             f"Statement does not reconcile: accounted {accounted} against total {total}."
+        )
+
+    # ---- shared chargeback, one row per shared resource: each column adds up to the Summary's figure for it, and each
+    # row's shared cost is the sum of its row, so the sheet adds up both ways.
+    cells = {
+        w: _apportion([r["alloc"].get(w, 0.0) for r in parts], share_d[w])
+        for w in use_cases
+    }
+    kept_cells = _apportion([r["platform"] for r in parts], kept_d)
+    left_cells = _apportion([r["left"] for r in parts], unallocated_d)
+    shared_chargeback = []
+    for i, r in enumerate(parts):
+        rule_part = r["cost"] - r["measured"] - r["design"]
+        amounts = sorted(
+            (
+                (w, cells[w][i])
+                for w in use_cases
+                if cells[w][i] or abs(r["alloc"].get(w, 0.0)) > 1e-9
+            ),
+            key=lambda kv: -kv[1],
+        )
+        shared_chargeback.append(
+            {
+                "resource": r["resource"],
+                "resourceGroup": r["resourceGroup"],
+                "service": r["service"],
+                "cost": _r(sum(a for _, a in amounts) + kept_cells[i] + left_cells[i]),
+                "method": r["method"],
+                "signal": r["signal"],
+                "measuredAmount": _r(r["measured"]),
+                "sharedByDesignAmount": _r(r["design"]),
+                "ruleAmount": _r(rule_part),
+                "methodParts": _method_parts(
+                    r["cost"], r["measured"], r["design"], rule_part
+                )
+                if r["method"] == "measured"
+                else [],
+                "keptByPlatform": kept_cells[i],
+                "allocations": [{"workloadid": w, "amount": a} for w, a in amounts],
+                "agentAllocations": [
+                    {"workloadid": w, "agentid": ag, "amount": _r(a)}
+                    for (w, ag), a in sorted(r["agentAlloc"].items())
+                ],
+                "unallocated": left_cells[i],
+            }
+        )
+
+    # ---- call-outs found while building the figures
+    partly = [
+        (st["untagged"], st)
+        for st in tag_states.values()
+        if abs(st["untagged"]) >= 0.005 and abs(st["tagged"]) >= 0.005
+    ]
+    for _, st in sorted(partly, key=lambda kv: -abs(kv[0]))[:10]:
+        days = sorted(st["untaggedDays"])
+        when = (
+            f" ({days[0]})"
+            if len(days) == 1
+            else (f" ({days[0]} to {days[-1]})" if days else "")
+        )
+        since = f", tagged from {min(st['taggedDays'])}" if st["taggedDays"] else ""
+        warnings.append(
+            f"{st['name']}: {_r(st['untagged'])} of its cost{when} carries no workloadid tag and is counted "
+            f"as unattributed; {_r(st['tagged'])} is tagged{since}. The export carries each day's tags, so this "
+            "is most likely a resource tagged during the period."
+        )
+    if len(partly) > 10:
+        warnings.append(
+            f"{len(partly) - 10} more resource(s) are partly tagged in the same way (see Tag compliance)."
+        )
+    for w in use_cases:
+        if w not in direct and abs(shares[w]) >= 0.005:
+            registered = rules.tag_standard.get("registeredUseCases")
+            status = (
+                f" It isn't a registered use case in tagging standard {rules.tag_standard.get('version', '')} "
+                f"(section 4.2: {', '.join(registered)})."
+                if registered and w not in registered
+                else ""
+            )
+            warnings.append(
+                f"Use case '{w}' is charged {share_d[w]:.2f} only through measured usage that rules.json maps "
+                f"to it, but no resource in this report carries workloadid '{w}'. Check that '{w}' is a "
+                "registered use case (tagging standard) before charging it." + status
+            )
+
+    policy = []
+    for w in use_cases:
+        paid = [
+            (r["resource"], cells[w][i])
+            for i, r in enumerate(parts)
+            if cells[w][i] and (r["users"] is None or w not in r["users"])
+        ]
+        amount = _r(sum(a for _, a in paid))
+        if abs(amount) >= 0.005:
+            top = ", ".join(
+                f"{n} {a:,.2f}"
+                for n, a in sorted(paid, key=lambda x: (-abs(x[1]), x[0]))[:3]
+            )
+            policy.append(
+                f"'{w}' pays {amount:.2f} of shared cost through the agreed rule ({rules.method}) for "
+                f"{len(paid)} shared resource(s) where it has no measured usage of its own (largest: {top}). "
+                "Every use case is charged this way wherever usage isn't measured."
+            )
+    if unattributed_d:
+        policy.append(
+            f"Unattributed cost of {unattributed_d:.2f} (resources without a valid workloadid) isn't charged to "
+            "any use case; Tag compliance lists the resources."
         )
 
     if len(currencies) > 1:
@@ -293,19 +683,57 @@ def build_report(
         )
 
     attributed = total - unattributed
-    resources = sorted(
-        (
+    ranked = sorted(missing_by_resource.items(), key=lambda kv: -kv[1]["cost"])
+    listed, rest = ranked[:100], ranked[100:]
+    missing_shown = _apportion(
+        [v["cost"] for _, v in listed]
+        + ([sum(v["cost"] for _, v in rest)] if rest else []),
+        _r(missing_cost),
+    )
+    resources = [
+        {
+            "resource": k,
+            "name": v["name"],
+            "resourceGroup": v["group"],
+            "cost": missing_shown[i],
+            "missingTags": sorted(v["missing"]),
+        }
+        for i, (k, v) in enumerate(listed)
+    ]
+    if rest:
+        resources.append(
             {
-                "resource": k,
-                "name": v["name"],
-                "resourceGroup": v["group"],
-                "cost": _r(v["cost"]),
-                "missingTags": sorted(v["missing"]),
+                "resource": f"({len(rest)} other resources)",
+                "name": f"({len(rest)} other resources)",
+                "resourceGroup": "",
+                "cost": missing_shown[-1],
+                "missingTags": [],
             }
-            for k, v in missing_by_resource.items()
-        ),
-        key=lambda r: -r["cost"],
-    )[:100]
+        )
+
+    agents_of = defaultdict(set)
+    for w, ag in by_agent:
+        agents_of[w].add(ag)
+    by_agent_labelled = {
+        (w, NO_AGENTS if ag == NO_AGENT and agents_of[w] == {NO_AGENT} else ag): v
+        for (w, ag), v in by_agent.items()
+    }
+
+    def is_pool(k):
+        return k[1] == SHARED_CONSUMPTION
+
+    shared_rows = _split_rows(
+        shared_by_service,
+        ("service", "chargebackmodel"),
+        {True: pool_d, False: baseline_d},
+        is_pool,
+    )
+    for row in shared_rows:
+        largest = sorted(
+            service_resources[(row["service"], row["chargebackmodel"])].items(),
+            key=lambda kv: -abs(kv[1]),
+        )[:3]
+        row["largest"] = [{"resource": name, "cost": _r(v)} for name, v in largest]
 
     return {
         "period": period,
@@ -314,15 +742,15 @@ def build_report(
         "costColumn": rules.cost_column,
         "sharedCostMethod": rules.method,
         "totals": {
-            "total": _r(total),
-            "chargedToUseCases": _r(charged),
-            "direct": _r(sum(direct.values())),
+            "total": total_d,
+            "chargedToUseCases": _r(sum(s["total"] for s in statement)),
+            "direct": _r(sum(s["direct"] for s in statement)),
             "fromFoundryProjects": _r(sum(from_project.values())),
-            "sharedPool": _r(shared_pool),
-            "platformBaseline": _r(baseline),
-            "unattributed": _r(unattributed),
-            "unallocatedShared": _r(unallocated),
-            "keptByPlatform": _r(kept_by_platform),
+            "sharedPool": pool_d,
+            "platformBaseline": baseline_d,
+            "unattributed": unattributed_d,
+            "unallocatedShared": unallocated_d,
+            "keptByPlatform": kept_d,
         },
         "statement": statement,
         "reconciles": reconciles,
@@ -344,19 +772,22 @@ def build_report(
             else 0.0,
         },
         "breakdowns": {
-            "byService": _sorted_rows(by_service, ("workloadid", "service")),
-            "byAgent": _sorted_rows(by_agent, ("workloadid", "agentid")),
-            "byEnvironment": _sorted_rows(
-                {k: v for k, v in by_environment.items() if abs(v) >= 0.005},
+            "byService": _split_rows(
+                by_service, ("workloadid", "service"), direct_d, lambda k: k[0]
+            ),
+            "byAgent": _split_rows(
+                by_agent_labelled, ("workloadid", "agentid"), direct_d, lambda k: k[0]
+            ),
+            "byEnvironment": _split_rows(
+                by_environment,
                 ("workloadid", "environment"),
+                {None: total_d},
+                keep_zero=False,
             ),
-            "byCostCenter": _sorted_rows(
-                {k: v for k, v in by_costcenter.items() if abs(v) >= 0.005},
-                ("costcenter",),
+            "byCostCenter": _split_rows(
+                by_costcenter, ("costcenter",), {None: total_d}, keep_zero=False
             ),
-            "sharedByService": _sorted_rows(
-                shared_by_service, ("service", "chargebackmodel")
-            ),
+            "sharedByService": shared_rows,
         },
         "compliance": {
             "attributedPercent": _r(100.0 * attributed / total) if total else 100.0,
@@ -368,6 +799,10 @@ def build_report(
             "resources": resources,
         },
         "warnings": warnings,
+        "tagFindings": _tag_messages(tag_findings, rules.tag_standard),
+        "policy": policy,
+        "openDecisions": [dict(d) for d in rules.open_decisions],
+        "tagStandardVersion": rules.tag_standard.get("version", ""),
     }
 
 
@@ -539,6 +974,9 @@ def _allocate_resource(
             alloc["__rule_part__"] = rule_part
             alloc["__shared_by_design__"] = design_part
             alloc["__platform__"] = cost * platform / total
+            alloc["__measured_users__"] = frozenset(
+                w for (w, _), v in mapped.items() if v > 0
+            )
             return (
                 dict(alloc),
                 dict(agent_alloc),

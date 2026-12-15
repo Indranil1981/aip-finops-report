@@ -36,7 +36,9 @@ class _Style:
     """A cell format, built from the same keys the report uses (font_name, bold, num_format, top, ...)."""
 
     def __init__(self, spec: dict):
-        hex_ = lambda v: "FF" + v.lstrip("#").upper()  # noqa: E731
+        def hex_(v):
+            return "FF" + v.lstrip("#").upper()
+
         self.font = Font(
             name=spec.get("font_name"),
             size=spec.get("font_size"),
@@ -246,7 +248,10 @@ def _store_results(xml: str, cached: dict) -> str:
 class _Formats:
     def __init__(self, wb):
         base = {"font_name": "Arial", "font_size": 10}
-        add = lambda **kw: wb.add_format({**base, **kw})  # noqa: E731
+
+        def add(**kw):
+            return wb.add_format({**base, **kw})
+
         self.text = add()
         self.title = add(bold=True, font_size=14)
         self.subtitle = add(italic=True, font_color="#5B6B7A")
@@ -307,9 +312,23 @@ def _table(
     return last + 2
 
 
+NOT_CHECKED = [
+    "Tags on resource groups, and whether they reach the resources: the export carries each resource's own tags only.",
+    "Resources with no cost in the period: they aren't in the export.",
+    "Tags as they are today: the report uses each day's tags, as the export records them.",
+    "Use cases' cost-centre codes against the use-case register: the codes aren't in rules.json.",
+    "Who uses a shared resource where usage isn't measured: that cost is split by the agreed rule (see Policy).",
+    "Costs outside this subscription's Cost Management export.",
+]
+
+
 def method_text(r: dict) -> str:
     """How a shared resource was split: "rule", or its parts, e.g. "measured 34.6%, shared by design 65.4%"."""
     cost = r.get("cost") or 0.0
+    if r.get("method") == "measured" and r.get(
+        "methodParts"
+    ):  # from exact amounts, adding up to 100.0
+        return ", ".join(f"{p['label']} {p['percent']:g}%" for p in r["methodParts"])
     if r.get("method") != "measured" or not cost or "measuredAmount" not in r:
         return r.get("method", "rule")
     parts = [
@@ -531,22 +550,36 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         chart.set_y_axis({"num_format": MONEY, "num_font": {"name": "Arial"}})
         chart.set_x_axis({"num_font": {"name": "Arial"}})
         chart.set_legend({"position": "bottom", "font": {"name": "Arial"}})
-        ws.insert_chart(check_row + 3, 0, chart, {"x_scale": 1.3, "y_scale": 0.75})
+        chart_row = check_row + (
+            7 if envs else 3
+        )  # below the environment lines, never over them
+        ws.insert_chart(chart_row, 0, chart, {"x_scale": 1.3, "y_scale": 0.75})
 
     # ---------------------------------------------------------------- breakdowns
     b = rep["breakdowns"]
+
+    def largest(x):
+        return "; ".join(
+            f"{r['resource']} {r['cost']:,.2f}" for r in x.get("largest", [])
+        )
+
     sheets = [
         (
             "By service",
             ["Use case", "Service", "Cost"],
             [[x["workloadid"], x["service"], x["cost"]] for x in b["byService"]],
             [14, 26, 16],
+            {2},
+            "",
         ),
         (
             "By agent",
             ["Use case", "Agent", "Cost"],
             [[x["workloadid"], x["agentid"], x["cost"]] for x in b["byAgent"]],
             [14, 22, 16],
+            {2},
+            "Agent: the resource's agentid tag. (not agent-specific): the use case's resources without one. "
+            "(no agents): none of the use case's resources carries one.",
         ),
         (
             "By environment",
@@ -556,28 +589,40 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
                 for x in b["byEnvironment"]
             ],
             [18, 20, 16],
+            {2},
+            "",
         ),
         (
             "By cost centre",
             ["Cost centre", "Cost"],
             [[x["costcenter"], x["cost"]] for x in b["byCostCenter"]],
             [22, 16],
+            {1},
+            "Every cost row, by its costcenter tag, including resources without a valid workloadid.",
         ),
         (
             "Shared platform",
-            ["Service", "Chargeback model", "Cost"],
+            ["Service", "Chargeback model", "Cost", "Largest resources"],
             [
-                [x["service"], x["chargebackmodel"], x["cost"]]
+                [x["service"], x["chargebackmodel"], x["cost"], largest(x)]
                 for x in b["sharedByService"]
             ],
-            [26, 22, 16],
+            [26, 22, 16, 80],
+            {2},
+            "Largest resources: the three costliest resources in each line.",
         ),
     ]
+    if rep.get(
+        "environment"
+    ):  # a one-environment report: every row would say the same environment (Summary)
+        sheets = [x for x in sheets if x[0] != "By environment"]
     fd = rep.get("foundry", {})
-    for name, headers, rows, widths in sheets:
+    for name, headers, rows, widths, money, subtitle in sheets:
         s = wb.add_worksheet(name)
         s.write(0, 0, f"{name}: {period_label}", f.title)
-        nxt = _table(s, f, 2, headers, rows, {len(headers) - 1}, widths)
+        if subtitle:
+            s.write(1, 0, subtitle, f.subtitle)
+        nxt = _table(s, f, 2, headers, rows, money, widths)
         s.freeze_panes(3, 0)
         if name == "Shared platform" and fd.get("sharedFoundryModelCost"):
             # Evidence for the shared-Foundry decision: how much model cost the project tag attributes to use cases.
@@ -587,7 +632,7 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             s.write(
                 nxt + 2,
                 0,
-                "Not attributed (no project tag, for example Claude, or an unmapped project)",
+                "Not attributed (no project tag, for example a partner model, or an unmapped project)",
                 f.text,
             )
             s.write_number(nxt + 2, 2, fd["notAttributed"], f.money)
@@ -734,17 +779,40 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             "Foundry attribution",
             "Foundry tags model usage with project (and agent.name for agent requests, from November "
             "2026) for models sold by Azure, including Azure OpenAI. The project tag is a preview "
-            "feature; Claude and partner models aren't attributed to projects and stay in the shared pool.",
+            "feature; partner models aren't attributed to projects and stay in the shared pool.",
         ),
         ("Tagging standard", "AI Platform Resource Tagging Standard v1.0 (wiki 8.1)."),
+        (
+            "Rounding",
+            "Amounts are rounded to the cent. Every total is the sum of the amounts shown, and each amount is "
+            "within a cent of its exact value (largest-remainder rounding).",
+        ),
     ]
     for i, (k, v) in enumerate(notes, start=2):
         s.write(i, 0, k, f.label)
         s.write(i, 1, v, f.text)
     row = len(notes) + 3
-    s.write(row, 0, "Warnings", f.label)
-    for i, w in enumerate(rep["warnings"] or ["None"], start=row):
-        s.write(i, 1, w, f.warn if rep["warnings"] else f.text)
+    version = rep.get("tagStandardVersion", "")
+    decisions = [
+        f"{d['decision']} Owner: {d['owner']}." if d.get("owner") else d["decision"]
+        for d in rep.get("openDecisions", [])
+    ]
+    sections = [
+        ("Warnings", rep["warnings"], f.warn),
+        (
+            f"Tag findings (tagging standard {version})".replace(" ()", ""),
+            rep.get("tagFindings", []),
+            f.warn,
+        ),
+        ("Policy", rep.get("policy", []), f.text),
+        ("Open decisions", decisions, f.text),
+        ("Not checked by this report", NOT_CHECKED, f.text),
+    ]
+    for title, lines, fmt in sections:
+        s.write(row, 0, title, f.label)
+        for i, line in enumerate(lines or ["None"], start=row):
+            s.write(i, 1, line, fmt if lines else f.text)
+        row += max(1, len(lines)) + 1
 
     for sheet in wb.worksheets():
         sheet.set_landscape()

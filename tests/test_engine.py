@@ -101,7 +101,7 @@ class Proportional(unittest.TestCase):
             for a in self.rep["breakdowns"]["byAgent"]
         }
         self.assertEqual(agents[("acc", "cae")], 60.0)
-        self.assertEqual(agents[("acc", "(shared by agents)")], 20.0)
+        self.assertEqual(agents[("acc", "(not agent-specific)")], 20.0)
 
     def test_compliance(self):
         c = self.rep["compliance"]
@@ -278,7 +278,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
             {
                 ("acc", "cae"): 6.0,
                 ("acc", "trc"): 4.0,
-                ("acc", "(shared by agents)"): 2.0,
+                ("acc", "(not agent-specific)"): 2.0,
             },
         )
 
@@ -287,7 +287,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
         rows = [
             row(10, workloadid="acc", costcenter="dna", service="app-runtime"),
             self.foundry(30, project="proj-acc"),  # attributed
-            self.foundry(6),  # no project tag (for example Claude)
+            self.foundry(6),  # no project tag (for example a partner model)
             self.foundry(4, project="proj-new"),  # unmapped project
             shared(5, "shared-consumption", "knowledge-retrieval"),
         ]  # not Foundry: not counted

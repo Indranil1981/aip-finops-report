@@ -68,5 +68,116 @@
       "contains": "tst-",
       "workloadid": "tst"
     }
+  ],
+  "tagStandard": {
+    "_comment": "Allowed tag values from the AI Platform Resource Tagging Standard v1.0 (section 4 table and sections 4.1 to 4.15, 5.1). The report calls out values outside these lists and tags that contradict each other; it never changes them. Update this block when the standard changes.",
+    "version": "v1.0",
+    "registeredUseCases": [
+      "acc",
+      "finops"
+    ],
+    "agents": {
+      "acc": [
+        "cae",
+        "trc"
+      ]
+    },
+    "allowedValues": {
+      "platform": [
+        "aip"
+      ],
+      "environment": [
+        "sandbox",
+        "dev",
+        "test",
+        "preprod",
+        "prod"
+      ],
+      "criticality": [
+        "critical",
+        "high",
+        "medium",
+        "low"
+      ],
+      "dataclassification": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ],
+      "lifecyclestatus": [
+        "pilot",
+        "build",
+        "live",
+        "deprecated",
+        "decommissioning"
+      ],
+      "sharedresource": [
+        "true",
+        "false"
+      ],
+      "chargebackmodel": [
+        "shared-consumption",
+        "platform-baseline"
+      ],
+      "service": [
+        "app-runtime",
+        "ai-gateway",
+        "model-hosting",
+        "knowledge-retrieval",
+        "document-store",
+        "data-platform",
+        "integration",
+        "secrets",
+        "observability",
+        "container-registry",
+        "network",
+        "security"
+      ]
+    },
+    "sections": {
+      "platform": "4.1",
+      "workloadid": "4.2",
+      "service": "4.3",
+      "environment": "4.4",
+      "owner": "4.5",
+      "costcenter": "5.1",
+      "criticality": "4.7",
+      "dataclassification": "4.8",
+      "lifecyclestatus": "4.10",
+      "sharedresource": "4.11",
+      "chargebackmodel": "4.12",
+      "expirydate": "4.13",
+      "managedby": "4.14",
+      "agentid": "4.15"
+    },
+    "platformCostCenter": "CC-AIP",
+    "expiryRequiredFor": {
+      "lifecyclestatus": [
+        "pilot",
+        "decommissioning"
+      ],
+      "environment": [
+        "sandbox"
+      ]
+    }
+  },
+  "openDecisions": [
+    {
+      "decision": "Which report shows platform cost that has no environment, such as the Azure DevOps organisation (users, Advanced Security): today it appears in no environment's report.",
+      "owner": "FinOps POC lead"
+    },
+    {
+      "decision": "Cost-centre codes: resources carry 'dna'; the tagging standard requires CC-AIP for the platform (5.1) and each use case's finance code.",
+      "owner": "Project lead, with finance"
+    },
+    {
+      "decision": "Foundry project naming: one project per use case or one per agent.",
+      "owner": "Project lead"
+    },
+    {
+      "decision": "A monthly Cost Management export for settled figures, alongside the daily month-to-date one.",
+      "owner": "Project lead"
+    }
   ]
 }

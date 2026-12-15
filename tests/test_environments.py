@@ -123,7 +123,8 @@ class FindingTheEnvironment(unittest.TestCase):
         self.assertEqual(s["otherEnvironments"], {"prod": 2, "qa": 3, "sbx": 0.5})
         self.assertEqual(s["noEnvironment"], 1.5)
         self.assertEqual(
-            s["noEnvironmentLargest"][0], {"resource": "untagged-x", "cost": 1.25}
+            s["noEnvironmentLargest"][0],
+            {"resource": "untagged-x", "service": "svc", "cost": 1.25},
         )
         self.assertEqual(
             s["exportTotal"], 22
@@ -189,9 +190,14 @@ class AnEnvironmentsReport(unittest.TestCase):
         )  # the report covers DEV only
         self.assertEqual(env["exportTotal"], round(env["included"] + 16.5 + 0.75, 2))
         self.assertTrue(res.file_name.startswith("aip-chargeback-dev-2026-12"))
-        note = next(w for w in rep["warnings"] if "no environment" in w)
+        note = next(
+            w for w in rep["policy"] if "no environment" in w
+        )  # cost charged to no one: Policy
         self.assertIn(
-            "left out of this DEV report. Largest: mystery-resource (0.75).", note
+            "It appears in no environment's report, so it is charged to no one.", note
+        )
+        self.assertIn(
+            "left out of this DEV report. Largest: mystery-resource (svc, 0.75).", note
         )
         ws = openpyxl.load_workbook(io.BytesIO(res.content))["Summary"]
         cells = {str(c.value) for r in ws.iter_rows() for c in r if c.value is not None}

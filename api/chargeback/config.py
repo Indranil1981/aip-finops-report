@@ -57,6 +57,10 @@ class Rules:
     # by resource name; shown as "shared by design", without a warning.
     shared_by_design: frozenset = frozenset()
     mandatory_tags: tuple = MANDATORY_TAGS
+    tag_standard: dict = field(
+        default_factory=dict
+    )  # allowed tag values from the tagging standard (rules.json)
+    open_decisions: tuple = ()  # decisions still open: ({"decision", "owner"}, ...)
 
     @classmethod
     def load(cls, path: str | Path) -> Rules:
@@ -86,6 +90,16 @@ class Rules:
             mandatory_tags=tuple(data.get("mandatoryTags", MANDATORY_TAGS)),
             shared_by_design=frozenset(
                 n.lower() for n in data.get("sharedByDesign", [])
+            ),
+            tag_standard={
+                k: v
+                for k, v in data.get("tagStandard", {}).items()
+                if not k.startswith("_")
+            },
+            open_decisions=tuple(
+                d
+                for d in data.get("openDecisions", [])
+                if isinstance(d, dict) and d.get("decision")
             ),
         )
         rules.validate()

@@ -121,13 +121,24 @@ def expected_parts(cost=100.0):
     return round(measured, 2), round(design, 2), round(cost - measured - design, 2)
 
 
-def method_text(parts, cost=100.0):
-    labels = ("measured", "shared by design", "rule")
-    return ", ".join(
-        f"{label} {round(100 * amount / cost, 1):g}%"
-        for label, amount in zip(labels, parts)
-        if abs(amount) >= 0.005
+def method_text(parts=None, cost=100.0):
+    """The Method text from the exact volumes (not the rounded amounts): each part to 0.1%, adding up to 100.0%, the
+    leftover tenths going to the parts rounding moved furthest (largest remainder). Computed here independently."""
+    total = units_of(*USE_CASE_OWNERS, "shared", "orphaned")
+    exact = [
+        100.0 * units_of(*USE_CASE_OWNERS) / total,
+        100.0 * units_of("shared") / total,
+    ]
+    exact.append(100.0 - sum(exact))
+    tenths = [round(p * 10) for p in exact]
+    remainder = [round(exact[i] * 10 - tenths[i], 9) for i in range(3)]
+    order = sorted(
+        range(3), key=lambda i: -remainder[i] if 1000 > sum(tenths) else remainder[i]
     )
+    for i in range(abs(1000 - sum(tenths))):
+        tenths[order[i]] += 1 if 1000 > sum(tenths) else -1
+    labels = ("measured", "shared by design", "rule")
+    return ", ".join(f"{label} {t / 10:g}%" for label, t in zip(labels, tenths) if t)
 
 
 def orphan_note(cost=100.0):

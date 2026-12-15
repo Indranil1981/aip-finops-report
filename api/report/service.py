@@ -47,6 +47,41 @@ def with_discovered(settings: Settings, rows) -> Settings:
     return replace(settings, **changes) if changes else settings
 
 
+def _environment_findings(env: str, summary: dict, rules) -> list:
+    """Environment call-outs against the tagging standard: environment values the standard doesn't list (this report's
+    and the ones left out), and resources with no environment whose parent or resource group points to this one.
+    env may come in any case ("DEV" for display); the standard's values are lower case."""
+    std = rules.tag_standard
+    key, label = env.lower(), env.upper()
+    allowed = std.get("allowedValues", {}).get("environment", [])
+    where = f"tagging standard {std.get('version', '')}, section {std.get('sections', {}).get('environment', '4.4')}"
+    out = []
+    if allowed and key not in allowed:
+        out.append(
+            f"This report's environment '{key}' isn't one of the standard's environments ({where}: "
+            f"{', '.join(allowed)})."
+        )
+    for other, cost in sorted(summary["otherEnvironments"].items()):
+        if allowed and other.lower() not in allowed:
+            out.append(
+                f"Environment '{other}' ({cost:.2f} left out of this report) isn't one of the standard's "
+                f"environments ({where}: {', '.join(allowed)})."
+            )
+    likely = [
+        x for x in summary.get("noEnvironmentLikely", []) if x["environment"] == key
+    ]
+    for x in likely[:10]:
+        out.append(
+            f"{x['resource']} has no environment tag, but its {x['where']} ends in -{key}: its {x['cost']:.2f} "
+            f"was left out of this {label} report ({where})."
+        )
+    if len(likely) > 10:
+        out.append(
+            f"{len(likely) - 10} more resource(s) without an environment tag look like {label} in the same way."
+        )
+    return out
+
+
 def generate(
     exports_store,
     settings: Settings,
@@ -68,7 +103,7 @@ def generate(
     folder, blobs = runs[period]
     with _export_files(period):
         rows = load_rows(store, blobs, rules, period, settings.subscription_ids)
-    env_summary, env_notes = None, []
+    env_summary, env_notes, env_findings, env_policy = None, [], [], []
     if (
         settings.report_environment
     ):  # one subscription, three environments: keep this one's resources
@@ -83,13 +118,15 @@ def generate(
             )
         if env_summary["noEnvironment"]:
             largest = ", ".join(
-                f"{x['resource']} ({x['cost']:.2f})"
+                f"{x['resource']} ({x['service'] + ', ' if x.get('service') else ''}{x['cost']:.2f})"
                 for x in env_summary["noEnvironmentLargest"]
             )
-            env_notes.append(
+            env_policy.append(
                 f"{env_summary['noEnvironment']:.2f} of cost has no environment (no environment tag, no "
-                f"-dev/-qa/-prod name suffix) and was left out of this {env} report. Largest: {largest}."
+                f"-dev/-qa/-prod name suffix) and was left out of this {env} report. Largest: {largest}. "
+                "It appears in no environment's report, so it is charged to no one."
             )
+        env_findings.extend(_environment_findings(env, env_summary, rules))
     notes = []
     if usage is None and usage_collector is not None:
         try:
@@ -115,6 +152,8 @@ def generate(
             )
     rep = build_report(rows, rules, period, usage or {})
     rep["warnings"].extend(env_notes + notes)
+    rep["tagFindings"] = env_findings + rep.get("tagFindings", [])
+    rep["policy"] = env_policy + rep.get("policy", [])
     rep["environment"] = env_summary
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
     partial = periods.is_partial(period, today)
@@ -230,6 +269,8 @@ def to_payload(result: ReportResult) -> dict:
         },
         "reconciles": result.report["reconciles"],
         "warnings": result.report["warnings"],
+        "tagFindings": result.report.get("tagFindings", []),
+        "policy": result.report.get("policy", []),
     }
 
 
@@ -313,6 +354,8 @@ def send(
         "recipientsRefused": len(refused),
         "reconciles": result.report["reconciles"],
         "warnings": len(result.report["warnings"]),
+        "tagFindings": len(result.report.get("tagFindings", [])),
+        "policy": len(result.report.get("policy", [])),
     }
 
 

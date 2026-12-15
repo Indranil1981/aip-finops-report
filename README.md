@@ -28,7 +28,7 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 | Folder | What it is |
 |---|---|
 | `api/` | The Function App (Python 3.11): chargeback engine, workbook, email, and the four functions above |
-| `api/rules.json` | Chargeback rules: Foundry project to use case (ACC, and the POC's test use case `tst`), agents, usage mapping, the shared-cost rule |
+| `api/rules.json` | Chargeback rules: Foundry project to use case (ACC, and the POC's test use case `tst`), agents, usage mapping, the shared-cost rule, the tagging standard's allowed values, open decisions |
 | `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
 | `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
 | `tools/` | `make_package.py` builds the code package |
@@ -193,6 +193,23 @@ uses the best basis available, and each fallback is noted with its reason:
 Indexes, containers or projects not named by the tagging standard (section 4.13) are called out; their share is split by
 the agreed rule. `sharedByDesign` (`api/rules.json`) remains for a shared resource that should be split by the rule on
 purpose; it's empty today.
+
+### Call-outs: tags and policy
+
+The report calls out, and never fixes, anything wrong in the tags or worth knowing about the policy. The Notes sheet
+lists it in sections: **Warnings** (data and collection), **Tag findings**, **Policy**, **Open decisions** and **Not
+checked by this report**; the email counts them.
+
+- **Tag findings** are checked against the AI Platform Resource Tagging Standard, whose allowed values `tagStandard` in
+  `api/rules.json` carries, with the standard's section numbers: values outside the lists (including environments such
+  as `qa`, which the standard doesn't list), upper-case values, unregistered use cases and agents, platform resources
+  without the platform cost centre (5.1), tags that contradict each other (`sharedresource`, `chargebackmodel` on a use
+  case, an environment tag against the name), a missing, malformed or past `expirydate`, and `owner` or `managedby` in
+  the wrong form. Resources without an environment whose parent or resource group points to this report's environment
+  are named. Update `tagStandard` when the standard changes.
+- **Policy** shows the effect of the rules: what each use case pays through the agreed rule for shared resources where
+  it has no measured usage, and cost charged to no one (unattributed, or with no environment).
+- **Open decisions** come from `openDecisions` in `api/rules.json` (decision and owner), reviewed like any rule change.
 
 Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`
 (case-insensitive "contains"; the first match wins, so specific entries go first):
