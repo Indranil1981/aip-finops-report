@@ -31,33 +31,59 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 | `api/rules.json` | Chargeback rules: Foundry project to use case (ACC, and the POC's test use case `tst`), agents, usage mapping, the shared-cost rule |
 | `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
 | `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
-| `tools/` | `make_package.py` builds the code package; `make_sample_export.py` makes test data; demo inputs in `samples/` |
-| `tests/` | Automated tests (unit tests, the full chain on sample data, the pipeline files) |
-| `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, DEV release, pull request tests), `templates/` (test, build, release stages), `scripts/` (health check) |
+| `tools/` | `make_package.py` builds the code package |
+| `tests/` | Automated tests (pytest): unit tests, the full chain on generated data, every scenario combination, the pipeline files. All test data is generated in code (`tests/factories.py`, `tests/conftest.py`) |
+| `pyproject.toml`, `uv.lock` | Dependencies, managed with uv: the app's packages, plus the `test` and `dev` groups. `api/requirements.txt` is exported from `uv.lock` (Azure Functions installs only from a requirements file) |
+| `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, pull request checks, DEV, QA and PROD releases), `templates/` (test and lint, security scan, build, release stages), `scripts/` (requirements export, security gating, health check) |
 
 ## Run it locally (no Azure needed)
 
+With [uv](https://docs.astral.sh/uv/) installed. Behind the company proxy, add `--system-certs` to uv commands (or set
+`UV_SYSTEM_CERTS=1` once), so uv trusts the proxy's certificate from the machine's certificate store.
+
 ```powershell
-python -m pip install -r api/requirements.txt -r devops/requirements-dev.txt   # app and test-only packages
-python -m unittest discover -s tests -v             # the full test suite
-python tools/make_sample_export.py --out sample-export --month 2026-11
-cd api; python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
+uv sync --group test                                  # the locked packages: app, tests and code-quality tools
+uv run pytest                                         # the full test suite
+uv run ruff check . ; uv run ruff format --check .    # the code checks the pipeline runs
+uv run python tests/factories.py --out sample-export --month 2026-11
+cd api; uv run python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
 
 Open `aip-chargeback-2026-11.xlsx`. The sample data is made up. Nothing here touches Azure or sends email.
 
-To see shared costs split between two use cases by measured usage (sample usage and rules in `tools/samples/`):
+To see shared costs split between two use cases by measured usage (the generator also writes demo rules and usage):
 
 ```powershell
-python tools/make_sample_export.py --out sample2 --month 2026-11 --second-use-case
-cd api; python -m report --exports ../sample2 --period 2026-11 --rules ../tools/samples/rules-demo.json `
-  --usage ../tools/samples/usage-demo.json --out ../measured-2026-11.xlsx; cd ..
+uv run python tests/factories.py --out sample2 --month 2026-11 --second-use-case
+cd api; uv run python -m report --exports ../sample2 --period 2026-11 --rules ../sample2/demo-rules.json `
+  --usage ../sample2/demo-usage.json --out ../measured-2026-11.xlsx; cd ..
 ```
+
+## Test data
+
+All test data is generated in code (`tests/factories.py`); nothing is hard-coded or read from data files. The sample
+platform is built from rules: its use cases and agents from `api/rules.json`, resource names from the naming standard,
+tags from the tagging standard. Amounts (costs, usage, container volumes) come from a seeded random generator, so
+they're realistic and identical on every run. The tests compute their expectations from the generated data (for
+example `factories.expected_figures`), so they hold whatever the seed: change `SEED` to try another sample.
+`tests/conftest.py` generates every combination of the scenario settings (`factories.SCENARIO_AXES`).
+
+## Changing dependencies
+
+Dependencies live in `pyproject.toml`; `uv.lock` pins every version. After a change:
+
+```bash
+uv lock --system-certs                                  # update uv.lock
+bash devops/pipelines/scripts/export-requirements.sh    # regenerate api/requirements.txt from it
+```
+
+Commit all three files. The pipeline fails if `api/requirements.txt` no longer matches `uv.lock`.
 
 ## CI/CD in Azure DevOps
 
-`devops/pipelines/finops/test-finops.yml` runs the tests on every pull request (through the build validation policy on
-`main`). `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: tests, builds the package and,
+`devops/pipelines/finops/test-finops.yml` runs on every pull request (through the build validation policy on `main`),
+and weekly on `main`: the tests with coverage, the code checks (ruff), and GitHub Advanced Security (CodeQL and
+dependency scanning) with a gate that fails on open High or Critical dependency vulnerabilities. `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: tests, builds the package and,
 after the DEV environment's approval, publishes it to the DEV Function App and checks it answers. The tests run on a
 Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
 (`POOL-AIP-DEV`), whose machines already trust the company proxy, and publish with Azure Functions Core Tools as the
@@ -114,13 +140,59 @@ Every failure returns JSON with `error` (what happened), `kind` (a short code, a
 | Run now, or test to chosen addresses | `POST /api/send` with the function key; optional body `{"recipients": [...]}` |
 | Chargeback rules | `api/rules.json`, through a pull request |
 
+## One subscription, three environments
+
+DEV, QA and PROD share one subscription, so each environment's Function App reports only its own resources:
+`REPORT_ENVIRONMENT` = `dev`, `qa` or `prod` (empty: no filter). A resource's environment is its `environment` tag or,
+failing that, its name's suffix (`-dev`, `-qa`, `-prod`, `-prd`; storage accounts and container registries end without
+a hyphen, as in `azeuaipfinopsdev`). The rest is left out but counted on the Summary sheet (other environments, and no
+environment, whose largest resources are listed in the notes), so the report still reconciles to the export. The file
+name and the email subject carry the environment (`aip-chargeback-dev-2026-12.xlsx`, "AI Platform chargeback (DEV)").
+Each environment's `USAGE_*` settings point at that environment's shared resources.
+
 ## Measured usage for shared resources
 
 | Shared service | Signal | App setting |
 |---|---|---|
-| Cosmos DB | Request units per container (Azure Monitor metrics) | `USAGE_COSMOS_ACCOUNT_IDS` |
-| AI Search | Queries per index (operation logs in the workspace) | `USAGE_SEARCH_SERVICES` |
+| Cosmos DB | Billed throughput per database and container (Azure Monitor metrics); request units if unreadable | Found from the tags |
+| AI Search | Index size (storage plus vectors) per index; queries per index if sizes are unreadable; else the rule | Found from the tags |
 | Log Analytics | Billable data per source resource | `USAGE_LAW_RESOURCE_NAME` |
+
+Foundry's agent service stores each project's threads, agents and run state in Cosmos DB containers named after the
+project's internal ID (`<ID>-thread-message-store`, `<ID>-run-state-v1`, …). With `USAGE_FOUNDRY_ACCOUNT_IDS` set, the
+report looks up each project's ID (read-only) and maps those containers through `foundryProjects` (project name → use
+case), the same mapping as the model cost: a new use case's project needs one readable line, no IDs. Besides a use case,
+`foundryProjects` and `usageMapping` accept two targets: `shared` (split among use cases by the agreed rule, by design,
+without a warning; used for the platform's shared project, `proj-azeu-aip-shd-dev`) and `platform` (kept by the
+platform). The Shared chargeback sheet shows each resource's parts, for example "measured 34.6%, shared by design 65.4%".
+
+Cosmos DB is split by **billed throughput**, because the account is billed for the throughput each container reserves,
+used or not (storage and backup are a negligible part of its cost). For each database and container, the report sums
+the hourly `ProvisionedThroughput` (the RU/s billed in each hour: manual containers at the RU/s set, autoscale ones at the
+highest RU/s scaled to, never below 10% of their maximum) and weights autoscale containers by 1.5, the autoscale rate;
+if that can't be read, it falls back to request units consumed, with a note. Usage is read per database and container
+(`<database>/<container>`, all of them: Azure Monitor returns only 10 series by default, so the query asks for every
+one). Containers named after a Foundry project ID that matches no project in the declared account are called out as
+orphaned agent storage, with their cost. Each key is attributed by the first rule that applies
+(tagging standard, section 4.13): a container named after a Foundry project's ID → that project in `foundryProjects`;
+an explicit `usageMapping` line (exceptions, agent splits); a database `aip-<workloadid>` → that use case; a container
+`<workloadid>-<purpose>` → that use case; a container `shared-<purpose>` → shared by design. The use case rules apply
+only to use cases the report knows (with cost, or in the rules), so a container such as `app-logs` isn't guessed.
+
+**The report decides from conditions, on every run, not from switches.** The shared resources it measures are those
+tagged `workloadid = platform-shared` and `chargebackmodel = shared-consumption` in its environment (the `USAGE_*`
+lists are optional overrides), so a new shared resource, correctly tagged, is measured from the next report. Each one
+uses the best basis available, and each fallback is noted with its reason:
+
+| Service | Basis, in order of preference |
+|---|---|
+| Cosmos DB | Billed throughput (needs Monitoring Reader); else request units consumed |
+| AI Search | Index size (needs Search Service Contributor on the service and a private route); else queries per index (needs its logs in the workspace); else the agreed rule |
+| Foundry agent storage | Resolved to the project through the shared Foundry account found from the tags |
+
+Indexes, containers or projects not named by the tagging standard (section 4.13) are called out; their share is split by
+the agreed rule. `sharedByDesign` (`api/rules.json`) remains for a shared resource that should be split by the rule on
+purpose; it's empty today.
 
 Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`
 (case-insensitive "contains"; the first match wins, so specific entries go first):
@@ -136,7 +208,7 @@ If collection fails, the report still runs, with the agreed rule and a warning.
 
 ## Working in the client's VS Code
 
-Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Create a Python 3.11 environment,
-`pip install -r api/requirements.txt -r devops/requirements-dev.txt` (use the client's package feed if the public index is blocked), and run
-the tests from the Testing panel. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
+Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Run `uv sync --group test
+--system-certs` (it creates `.venv` with Python 3.11), select `.venv` as the interpreter, and run the tests from the
+Testing panel (pytest). Optionally, `uv run pre-commit install` runs the code checks on every commit. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
 (subscription IDs, recipients, mail server details) out of the repository, and work through pull requests.

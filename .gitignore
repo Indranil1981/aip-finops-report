@@ -5,3 +5,9 @@ api/local.settings.json
 api/.python_packages/
 *.xlsx
 dist/
+
+# uv, pytest and ruff
+.coverage
+coverage.xml
+.pytest_cache/
+.ruff_cache/

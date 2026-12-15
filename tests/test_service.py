@@ -5,11 +5,12 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from openpyxl import load_workbook
+
 import _paths  # noqa: F401
-import make_sample_export as sample
+import factories as sample
 from chargeback.config import Rules, Settings
 from chargeback.store import LocalStore
-from openpyxl import load_workbook
 from report import service
 
 
@@ -20,16 +21,30 @@ class Service(unittest.TestCase):
         self.rules = Rules.load(Settings.rules_path)
 
     def gen(self, spec, today):
-        return service.generate(LocalStore(self.tmp), Settings(), self.rules, spec, today)
+        return service.generate(
+            LocalStore(self.tmp), Settings(), self.rules, spec, today
+        )
 
     def test_payload_carries_a_real_workbook(self):
         p = service.to_payload(self.gen("previous-month", date(2026, 12, 2)))
-        self.assertEqual((p["period"], p["periodLabel"], p["partial"]), ("2026-11", "November 2026", False))
+        self.assertEqual(
+            (p["period"], p["periodLabel"], p["partial"]),
+            ("2026-11", "November 2026", False),
+        )
         self.assertEqual(p["fileName"], "aip-chargeback-2026-11.xlsx")
         wb = load_workbook(io.BytesIO(base64.b64decode(p["contentBase64"])))
         self.assertIn("Summary", wb.sheetnames)
         self.assertTrue(p["reconciles"])
-        self.assertEqual(set(p["totals"]), {"total", "chargedToUseCases", "sharedPool", "platformBaseline", "unattributed"})
+        self.assertEqual(
+            set(p["totals"]),
+            {
+                "total",
+                "chargedToUseCases",
+                "sharedPool",
+                "platformBaseline",
+                "unattributed",
+            },
+        )
 
     def test_current_month_is_flagged_month_to_date(self):
         r = self.gen("month-to-date", date(2026, 11, 20))
@@ -39,9 +54,19 @@ class Service(unittest.TestCase):
     def test_failed_usage_collection_falls_back_to_the_rule(self):
         def broken(settings, period):
             raise RuntimeError("no access")
-        r = service.generate(LocalStore(self.tmp), Settings(), self.rules, "previous-month", date(2026, 12, 2), usage_collector=broken)
+
+        r = service.generate(
+            LocalStore(self.tmp),
+            Settings(),
+            self.rules,
+            "previous-month",
+            date(2026, 12, 2),
+            usage_collector=broken,
+        )
         self.assertTrue(r.report["reconciles"])
-        self.assertTrue(any("Measured usage not collected" in w for w in r.report["warnings"]))
+        self.assertTrue(
+            any("Measured usage not collected" in w for w in r.report["warnings"])
+        )
         self.assertEqual(r.report["sharedChargeback"]["measuredPercent"], 0.0)
 
     def test_missing_month_raises_no_data(self):

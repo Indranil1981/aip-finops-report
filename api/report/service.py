@@ -1,9 +1,10 @@
 """Generates the report for a period: finds the export data, runs the chargeback engine, builds the workbook."""
+
 from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from chargeback.build import latest_run_per_period, load_rows
 from chargeback.config import Rules, Settings
@@ -29,11 +30,37 @@ class ReportResult:
     report: dict
 
 
-def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, today: date | None = None,
-             usage: dict | None = None, usage_collector=None) -> ReportResult:
-    today = today or datetime.now(timezone.utc).date()
+def with_discovered(settings: Settings, rows) -> Settings:
+    """The settings with the shared resources to measure found from the cost data (tagged platform-shared and
+    shared-consumption, in this environment), wherever a USAGE_* list isn't set: a set list is an explicit override."""
+    from dataclasses import replace
+
+    from chargeback.usage import discover_shared
+
+    found, changes = discover_shared(rows), {}
+    if not settings.usage_cosmos_account_ids:
+        changes["usage_cosmos_account_ids"] = tuple(found["cosmos"])
+    if not settings.usage_search_services:
+        changes["usage_search_services"] = tuple(found["search"])
+    if not getattr(settings, "usage_foundry_account_ids", ()):
+        changes["usage_foundry_account_ids"] = tuple(found["foundry"])
+    return replace(settings, **changes) if changes else settings
+
+
+def generate(
+    exports_store,
+    settings: Settings,
+    rules: Rules,
+    spec: str | None,
+    today: date | None = None,
+    usage: dict | None = None,
+    usage_collector=None,
+) -> ReportResult:
+    today = today or datetime.now(UTC).date()
     period = periods.resolve(spec, today)
-    store = ExplainingStore(exports_store, settings.exports_account_url, settings.exports_container)
+    store = ExplainingStore(
+        exports_store, settings.exports_account_url, settings.exports_container
+    )
     with _export_files(period):
         runs = latest_run_per_period(store, settings.exports_prefix)
     if period not in runs:
@@ -41,23 +68,62 @@ def generate(exports_store, settings: Settings, rules: Rules, spec: str | None, 
     folder, blobs = runs[period]
     with _export_files(period):
         rows = load_rows(store, blobs, rules, period, settings.subscription_ids)
+    env_summary, env_notes = None, []
+    if (
+        settings.report_environment
+    ):  # one subscription, three environments: keep this one's resources
+        from chargeback import environments
+
+        rows, env_summary = environments.split(rows, settings.report_environment)
+        env = settings.report_environment.upper()
+        if not rows:
+            raise NoData(
+                f"No {env} cost in the Cost Management export for {period} (the export's rows belong to other "
+                f"environments, or have no environment tag)."
+            )
+        if env_summary["noEnvironment"]:
+            largest = ", ".join(
+                f"{x['resource']} ({x['cost']:.2f})"
+                for x in env_summary["noEnvironmentLargest"]
+            )
+            env_notes.append(
+                f"{env_summary['noEnvironment']:.2f} of cost has no environment (no environment tag, no "
+                f"-dev/-qa/-prod name suffix) and was left out of this {env} report. Largest: {largest}."
+            )
     notes = []
     if usage is None and usage_collector is not None:
         try:
-            usage, notes = usage_collector(settings, period)
-        except Exception as exc:  # the report still runs, with the agreed rule; details go to the log
+            usage, notes = usage_collector(with_discovered(settings, rows), period)
+        except (
+            Exception
+        ) as exc:  # the report still runs, with the agreed rule; details go to the log
             from chargeback.usage import short_reason
-            usage, notes = {}, [f"Measured usage not collected ({short_reason(exc)}); shared costs split by the agreed rule."]
+
+            usage, notes = (
+                {},
+                [
+                    f"Measured usage not collected ({short_reason(exc)}); shared costs split by the agreed rule."
+                ],
+            )
             import logging
-            logging.getLogger("aip.finops.report").warning("measured usage not collected (%s): %s",
-                                                           type(exc).__name__, exc, exc_info=exc)
+
+            logging.getLogger("aip.finops.report").warning(
+                "measured usage not collected (%s): %s",
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+            )
     rep = build_report(rows, rules, period, usage or {})
-    rep["warnings"].extend(notes)
+    rep["warnings"].extend(env_notes + notes)
+    rep["environment"] = env_summary
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
     partial = periods.is_partial(period, today)
     label = periods.label(period)
     content = workbook.build(rep, label, partial)
-    name = f"aip-chargeback-{period}{'-month-to-date' if partial else ''}.xlsx"
+    env_part = f"{settings.report_environment}-" if settings.report_environment else ""
+    name = (
+        f"aip-chargeback-{env_part}{period}{'-month-to-date' if partial else ''}.xlsx"
+    )
     return ReportResult(period, label, partial, name, content, rep)
 
 
@@ -75,44 +141,70 @@ class _export_files:
         if exc is None or isinstance(exc, (ReportError, NoData)):
             return False
         raise ReportError(
-            f"The export files for {self.period} couldn't be read ({type(exc).__name__}: {exc}).", 500,
+            f"The export files for {self.period} couldn't be read ({type(exc).__name__}: {exc}).",
+            500,
             kind="export-file",
             hint="The export may be incomplete or in an unexpected format: check its format (CSV or Parquet, "
-                 "FOCUS dataset), run it again, then retry.") from exc
+            "FOCUS dataset), run it again, then retry.",
+        ) from exc
 
 
 def load_config():
     """Reads and checks the settings (from the environment) and the rules before anything touches Azure.
     Returns (settings, rules)."""
     import os
+
     url = (os.environ.get("EXPORTS_ACCOUNT_URL") or "").strip()
     if not url:
-        raise ReportError("The setting EXPORTS_ACCOUNT_URL is missing.", 500, kind="configuration",
-                          hint="Add it under Settings > Environment variables (https://<storage account>"
-                               ".blob.core.windows.net), then retry.")
+        raise ReportError(
+            "The setting EXPORTS_ACCOUNT_URL is missing.",
+            500,
+            kind="configuration",
+            hint="Add it under Settings > Environment variables (https://<storage account>"
+            ".blob.core.windows.net), then retry.",
+        )
     if not url.lower().startswith("https://"):
-        raise ReportError(f"The setting EXPORTS_ACCOUNT_URL must start with https:// (it is {url!r}).", 500,
-                          kind="configuration")
+        raise ReportError(
+            f"The setting EXPORTS_ACCOUNT_URL must start with https:// (it is {url!r}).",
+            500,
+            kind="configuration",
+        )
     try:
         settings = Settings.from_env()
     except (ValueError, TypeError) as exc:
-        raise ReportError(f"A setting has an invalid value ({exc}).", 500, kind="configuration",
-                          hint="Check the numbers and lists under Settings > Environment variables.") from exc
+        raise ReportError(
+            f"A setting has an invalid value ({exc}).",
+            500,
+            kind="configuration",
+            hint="Check the numbers and lists under Settings > Environment variables.",
+        ) from exc
     try:
         rules = Rules.load(settings.rules_path)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ReportError(f"The allocation rules ({settings.rules_path}) couldn't be loaded "
-                          f"({type(exc).__name__}: {exc}).", 500, kind="configuration",
-                          hint="The rules file is part of the code package: check the last release.") from exc
+        raise ReportError(
+            f"The allocation rules ({settings.rules_path}) couldn't be loaded "
+            f"({type(exc).__name__}: {exc}).",
+            500,
+            kind="configuration",
+            hint="The rules file is part of the code package: check the last release.",
+        ) from exc
     return settings, rules
 
 
-def load_mail_settings(env: dict | None = None) -> "mailer.MailSettings":
+def load_mail_settings(env: dict | None = None) -> mailer.MailSettings:
     try:
-        return mailer.MailSettings.from_env(env) if env is not None else mailer.MailSettings.from_env()
+        return (
+            mailer.MailSettings.from_env(env)
+            if env is not None
+            else mailer.MailSettings.from_env()
+        )
     except (ValueError, TypeError) as exc:
-        raise ReportError(f"An email setting has an invalid value ({exc}).", 500, kind="configuration",
-                          hint="Check the SMTP_* and REPORT_* settings under Settings > Environment variables.") from exc
+        raise ReportError(
+            f"An email setting has an invalid value ({exc}).",
+            500,
+            kind="configuration",
+            hint="Check the SMTP_* and REPORT_* settings under Settings > Environment variables.",
+        ) from exc
 
 
 def to_payload(result: ReportResult) -> dict:
@@ -126,7 +218,16 @@ def to_payload(result: ReportResult) -> dict:
         "contentType": XLSX,
         "contentBase64": base64.b64encode(result.content).decode("ascii"),
         "currency": result.report.get("currency", ""),
-        "totals": {k: t[k] for k in ("total", "chargedToUseCases", "sharedPool", "platformBaseline", "unattributed")},
+        "totals": {
+            k: t[k]
+            for k in (
+                "total",
+                "chargedToUseCases",
+                "sharedPool",
+                "platformBaseline",
+                "unattributed",
+            )
+        },
         "reconciles": result.report["reconciles"],
         "warnings": result.report["warnings"],
     }
@@ -136,36 +237,68 @@ class NotReconciled(RuntimeError):
     """The statement doesn't reconcile, and REPORT_SEND_WHEN_NOT_RECONCILED is false: nothing is sent."""
 
 
-def send(exports_store, settings: Settings, rules: Rules, mail: "mailer.MailSettings", spec: str | None,
-         today: date | None = None, usage_collector=None, smtp_cls=None, smtp_ssl_cls=None, sleep=None,
-         recipients=None) -> dict:
+def send(
+    exports_store,
+    settings: Settings,
+    rules: Rules,
+    mail: mailer.MailSettings,
+    spec: str | None,
+    today: date | None = None,
+    usage_collector=None,
+    smtp_cls=None,
+    smtp_ssl_cls=None,
+    sleep=None,
+    recipients=None,
+) -> dict:
     """Builds the report for the period and emails it. Checks the email settings and recipients first, so a
     misconfiguration fails before any work is done. `recipients` overrides REPORT_RECIPIENTS for a test send (still
     filtered to the allowed domains; copies are then not sent). Returns counts only: no addresses, no costs."""
     mail.check()
     domains = mail.allowed_domains
-    to, dropped = mailer.filter_recipients(mailer.split_addresses(recipients) if recipients else mail.recipients, domains)
+    to, dropped = mailer.filter_recipients(
+        mailer.split_addresses(recipients) if recipients else mail.recipients, domains
+    )
     if not to:
         raise mailer.NoAllowedRecipients(
-            f"No recipient is in the allowed domains ({', '.join(domains)}); nothing was sent.")
+            f"No recipient is in the allowed domains ({', '.join(domains)}); nothing was sent."
+        )
     cc, bcc = [], []
-    if not recipients:                                 # a test send goes only to the given addresses
+    if not recipients:  # a test send goes only to the given addresses
         taken = {a.lower() for a in to}
-        cc, dropped_cc = mailer.filter_recipients([a for a in mail.cc if a.lower() not in taken], domains)
+        cc, dropped_cc = mailer.filter_recipients(
+            [a for a in mail.cc if a.lower() not in taken], domains
+        )
         taken |= {a.lower() for a in cc}
-        bcc, dropped_bcc = mailer.filter_recipients([a for a in mail.bcc if a.lower() not in taken], domains)
+        bcc, dropped_bcc = mailer.filter_recipients(
+            [a for a in mail.bcc if a.lower() not in taken], domains
+        )
         dropped += dropped_cc + dropped_bcc
-    result = generate(exports_store, settings, rules, spec, today, usage_collector=usage_collector)
+    result = generate(
+        exports_store, settings, rules, spec, today, usage_collector=usage_collector
+    )
     if not result.report["reconciles"] and not mail.send_when_not_reconciled:
-        raise NotReconciled(f"The {result.period_label} statement does not reconcile with the Azure bill; "
-                            "nothing was sent (REPORT_SEND_WHEN_NOT_RECONCILED is false).")
+        raise NotReconciled(
+            f"The {result.period_label} statement does not reconcile with the Azure bill; "
+            "nothing was sent (REPORT_SEND_WHEN_NOT_RECONCILED is false)."
+        )
     attach, reason = mail.attach_workbook, ""
     if not attach:
         reason = "attachments are switched off"
     elif len(result.content) > mail.max_attachment_mb * 1024 * 1024:
-        attach, reason = False, f"it is larger than the {mail.max_attachment_mb:g} MB limit"
+        attach, reason = (
+            False,
+            f"it is larger than the {mail.max_attachment_mb:g} MB limit",
+        )
     message = mailer.build_message(result, mail, to, cc, bcc, attach, reason)
-    kwargs = {k: v for k, v in (("smtp_cls", smtp_cls), ("smtp_ssl_cls", smtp_ssl_cls), ("sleep", sleep)) if v is not None}
+    kwargs = {
+        k: v
+        for k, v in (
+            ("smtp_cls", smtp_cls),
+            ("smtp_ssl_cls", smtp_ssl_cls),
+            ("sleep", sleep),
+        )
+        if v is not None
+    }
     refused = mailer.send(message, mail, **kwargs)
     total = len(to) + len(cc) + len(bcc)
     return {
@@ -183,23 +316,39 @@ def send(exports_store, settings: Settings, rules: Rules, mail: "mailer.MailSett
     }
 
 
-def send_from_env(spec: str | None, recipients=None) -> dict:  # pragma: no cover - needs Azure
+def send_from_env(
+    spec: str | None, recipients=None
+) -> dict:  # pragma: no cover - needs Azure
     from chargeback.store import BlobStore
     from chargeback.usage import collect_from_env
 
     settings, rules = load_config()
     mail = load_mail_settings()
-    return send(_blob_store(BlobStore, settings), settings, rules, mail, spec, usage_collector=collect_from_env,
-                recipients=recipients)
+    return send(
+        _blob_store(BlobStore, settings),
+        settings,
+        rules,
+        mail,
+        spec,
+        usage_collector=collect_from_env,
+        recipients=recipients,
+    )
 
 
-def generate_from_env(spec: str | None) -> ReportResult:  # pragma: no cover - needs Azure
+def generate_from_env(
+    spec: str | None,
+) -> ReportResult:  # pragma: no cover - needs Azure
     from chargeback.store import BlobStore
     from chargeback.usage import collect_from_env
 
     settings, rules = load_config()
-    return generate(_blob_store(BlobStore, settings), settings, rules, spec,
-                    usage_collector=collect_from_env)
+    return generate(
+        _blob_store(BlobStore, settings),
+        settings,
+        rules,
+        spec,
+        usage_collector=collect_from_env,
+    )
 
 
 def _blob_store(cls, settings: Settings):
@@ -207,5 +356,9 @@ def _blob_store(cls, settings: Settings):
     try:
         return cls(settings.exports_account_url, settings.exports_container)
     except Exception as exc:
-        raise ReportError(f"The export storage couldn't be opened ({type(exc).__name__}: {exc}).", 500,
-                          kind="configuration", hint="Check EXPORTS_ACCOUNT_URL and EXPORTS_CONTAINER.") from exc
+        raise ReportError(
+            f"The export storage couldn't be opened ({type(exc).__name__}: {exc}).",
+            500,
+            kind="configuration",
+            hint="Check EXPORTS_ACCOUNT_URL and EXPORTS_CONTAINER.",
+        ) from exc

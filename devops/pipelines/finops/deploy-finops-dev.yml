@@ -11,6 +11,8 @@ trigger:
       - tests
       - tools
       - devops
+      - pyproject.toml     # dependency changes (with uv.lock) are released too
+      - uv.lock
 
 variables:
   - template: finops-config.yml

@@ -12,6 +12,7 @@ Results written to the results store:
 
 Run locally:  python -m chargeback.build --exports ./sample-export --results ./out
 """
+
 from __future__ import annotations
 
 import argparse
@@ -20,7 +21,7 @@ import logging
 import posixpath
 import re
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .config import Rules, Settings
 from .engine import build_report, statement_csv
@@ -81,11 +82,17 @@ def load_rows(store, blobs, rules: Rules, period: str, subscription_ids: tuple) 
     return rows
 
 
-def run(exports_store, results_store, settings: Settings, rules: Rules, all_months: bool = False) -> list[str]:
+def run(
+    exports_store,
+    results_store,
+    settings: Settings,
+    rules: Rules,
+    all_months: bool = False,
+) -> list[str]:
     """Builds reports for the most recent months (or all months) and returns the months built."""
     runs = latest_run_per_period(exports_store, settings.exports_prefix)
     periods = sorted(runs)
-    to_build = periods if all_months else periods[-settings.months_to_build:]
+    to_build = periods if all_months else periods[-settings.months_to_build :]
     built = []
     for period in to_build:
         folder, blobs = runs[period]
@@ -93,21 +100,41 @@ def run(exports_store, results_store, settings: Settings, rules: Rules, all_mont
         report = build_report(rows, rules, period)
         report["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
         results_store.write_text(f"{period}/report.json", json.dumps(report, indent=2))
-        results_store.write_text(f"{period}/statement.csv", statement_csv(report), "text/csv")
+        results_store.write_text(
+            f"{period}/statement.csv", statement_csv(report), "text/csv"
+        )
         built.append(period)
-        log.info("built %s from %s (%d rows, %d warnings)", period, folder, len(rows), len(report["warnings"]))
+        log.info(
+            "built %s from %s (%d rows, %d warnings)",
+            period,
+            folder,
+            len(rows),
+            len(report["warnings"]),
+        )
 
-    index = {"generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-             "periods": sorted(set(_existing_periods(results_store)) | set(built), reverse=True)}
+    index = {
+        "generatedAt": datetime.now(UTC).isoformat(timespec="seconds"),
+        "periods": sorted(
+            set(_existing_periods(results_store)) | set(built), reverse=True
+        ),
+    }
     results_store.write_text("periods.json", json.dumps(index, indent=2))
     return built
 
 
 def _existing_periods(results_store) -> list[str]:
-    return sorted({b.name.split("/")[0] for b in results_store.list("") if b.name.endswith("/report.json")})
+    return sorted(
+        {
+            b.name.split("/")[0]
+            for b in results_store.list("")
+            if b.name.endswith("/report.json")
+        }
+    )
 
 
-def run_from_env(all_months: bool = False) -> list[str]:  # pragma: no cover - needs Azure
+def run_from_env(
+    all_months: bool = False,
+) -> list[str]:  # pragma: no cover - needs Azure
     from .store import BlobStore
 
     settings = Settings.from_env()
@@ -120,15 +147,29 @@ def run_from_env(all_months: bool = False) -> list[str]:  # pragma: no cover - n
 def main(argv=None) -> None:
     from .store import LocalStore
 
-    p = argparse.ArgumentParser(description="Build chargeback reports from a local copy of a FOCUS export.")
-    p.add_argument("--exports", required=True, help="folder holding the export (as downloaded from storage)")
+    p = argparse.ArgumentParser(
+        description="Build chargeback reports from a local copy of a FOCUS export."
+    )
+    p.add_argument(
+        "--exports",
+        required=True,
+        help="folder holding the export (as downloaded from storage)",
+    )
     p.add_argument("--results", required=True, help="folder to write the results to")
     p.add_argument("--rules", default=Settings.rules_path)
-    p.add_argument("--all", action="store_true", help="build every month, not just the most recent")
+    p.add_argument(
+        "--all", action="store_true", help="build every month, not just the most recent"
+    )
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     settings = Settings(months_to_build=2, rules_path=a.rules)
-    built = run(LocalStore(a.exports), LocalStore(a.results), settings, Rules.load(a.rules), a.all)
+    built = run(
+        LocalStore(a.exports),
+        LocalStore(a.results),
+        settings,
+        Rules.load(a.rules),
+        a.all,
+    )
     print("built:", ", ".join(built) or "nothing (no export files found)")
 
 

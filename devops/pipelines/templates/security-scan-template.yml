@@ -1,0 +1,67 @@
+# Stage template: GitHub Advanced Security for Azure DevOps, as the platform's other repositories use it:
+# CodeQL (the code) and dependency scanning (api/requirements.txt), then a gate that fails the pipeline on open
+# alerts the policy in devops/pipelines/scripts/security-gating.ps1 doesn't accept.
+# Needs: Advanced Security enabled on the repository, and the service connection's identity allowed
+# "Advanced Security: View alerts" on it.
+parameters:
+  - name: ADO_SERVICE_CONNECTION
+    type: string
+
+stages:
+  - stage: SecurityScan
+    displayName: Security scan
+    dependsOn: []                       # runs alongside the tests
+    jobs:
+      - job: SecurityScan
+        displayName: CodeQL and dependency scanning
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: AdvancedSecurity-Codeql-Init@1
+            displayName: Initialise CodeQL (Python)
+            inputs:
+              languages: python
+              buildtype: none
+              enableAutomaticCodeQLInstall: true
+
+          - task: AdvancedSecurity-Dependency-Scanning@1
+            displayName: Dependency scanning (api/requirements.txt)
+
+          - task: AdvancedSecurity-Codeql-Analyze@1
+            displayName: CodeQL analysis
+            inputs:
+              WaitForProcessing: true
+
+  - stage: SecurityGating
+    displayName: Security gating
+    dependsOn: SecurityScan
+    jobs:
+      - job: SecurityGating
+        displayName: Fail on open alerts the policy doesn't accept
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: Obtain an Advanced Security token (service connection)
+            inputs:
+              azureSubscription: ${{ parameters.ADO_SERVICE_CONNECTION }}
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                $token = az account get-access-token `
+                  --scope https://app.vssps.visualstudio.com/.default `
+                  --query accessToken -o tsv
+                Write-Host "##vso[task.setvariable variable=ADVSEC_TOKEN;issecret=true]$token"
+
+          - task: PowerShell@2
+            displayName: Check the open alerts against the policy
+            inputs:
+              targetType: filePath
+              filePath: $(Build.SourcesDirectory)/devops/pipelines/scripts/security-gating.ps1
+              pwsh: true                # PowerShell 7
+            env:
+              MAPPED_ADO_PAT: $(ADVSEC_TOKEN)

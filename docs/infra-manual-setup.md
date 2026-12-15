@@ -96,10 +96,12 @@ Function App > Settings > Environment variables > App settings > + Add each:
 | `EXPORTS_CONTAINER` | `exports` |
 | `EXPORTS_PREFIX` | `aip/focus-daily` |
 | `AIP_SUBSCRIPTION_IDS` | DT AI Platform subscription ID |
-| `USAGE_COSMOS_ACCOUNT_IDS` | Resource ID of the shared Cosmos DB account |
-| `USAGE_SEARCH_SERVICES` | `srch-azeu-aip-shd-aif-dev` |
+| `REPORT_ENVIRONMENT` | `dev` (QA: `qa`, PROD: `prod`) |
+| `USAGE_COSMOS_ACCOUNT_IDS` | Optional: found from the tags if unset |
+| `USAGE_SEARCH_SERVICES` | Optional: found from the tags if unset |
 | `USAGE_LAW_WORKSPACE_ID` | Workspace ID (a GUID) of `LAW-AZEU-AIP-SHD-DEV` |
 | `USAGE_LAW_RESOURCE_NAME` | `LAW-AZEU-AIP-SHD-DEV` |
+| `USAGE_FOUNDRY_ACCOUNT_IDS` | Optional: found from the tags if unset |
 
 *Why:* tells the report where the cost files are, and which shared resources to measure.
 

@@ -2,4 +2,5 @@
 
 The package has no Azure dependencies except in store.BlobStore, so the logic can be tested anywhere.
 """
+
 __version__ = "1.0.0"

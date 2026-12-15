@@ -23,10 +23,26 @@ devops/pipelines/
 
 | When | Pipeline | Stages |
 |---|---|---|
-| A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Test |
+| A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Test (tests and code checks), and alongside it Security scan, then Security gating |
+| Weekly, Sunday 00:00 UTC, on `main` | `test-finops.yml` (schedule) | The same: finds new vulnerabilities in unchanged dependencies |
 | A merge into `main` | `deploy-finops-dev.yml` | Test, Build, then Release to DEV: after the `DEV` environment's approval, publish the package to `func-azeu-aip-finops-dev` and check `GET /api/health` |
 | Started manually, from `main` | `deploy-finops-qa.yml` | Test, Build, then Release to QA, after the `QA` environment's approval (Alex) |
 | Started manually, from `main` | `deploy-finops-prod.yml` | Test, Build, then Release to PROD, after the `PROD` environment's approval (Alex) |
+
+## Tests, code checks and security
+
+All on a Microsoft-hosted agent (`ubuntu-latest`), with Python 3.11 as in Azure; uv installs exactly the versions in
+`uv.lock`.
+
+| Stage | What it checks |
+|---|---|
+| Test: tests | `api/requirements.txt` matches `uv.lock` (`scripts/export-requirements.sh --check`); then pytest, with line and branch coverage of at least 80%. Test results and coverage are published on the run |
+| Test: code checks | ruff: lint (`ruff check`) and formatting (`ruff format --check`), with the rules in `pyproject.toml` |
+| Security scan | GitHub Advanced Security: CodeQL (the code) and dependency scanning (`api/requirements.txt`) |
+| Security gating | Fails if open alerts on the branch match the policy in `scripts/security-gating.ps1` (the platform's script): dependency vulnerabilities rated High or Critical; code alerts rated Critical, High, Medium or Error; secrets |
+
+Every release pipeline (DEV, QA, PROD) starts with the Test stage, so nothing is released without passing tests and
+code checks.
 
 ## How it fits Infineum's network
 
@@ -58,6 +74,8 @@ devops/pipelines/
 | Environment | `DEV` (existing), with its approval check, authorised for `deploy-finops-dev.yml` |
 | Pipelines | Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file: `/devops/pipelines/finops/deploy-finops-dev.yml`; again for `/devops/pipelines/finops/test-finops.yml` |
 | Branch policy | Repos > Branches > `main` > Branch policies > Build validation: the `test-finops.yml` pipeline, required |
+| Advanced Security | Project settings > Repositories > `aip-finops-report` > Settings: Advanced Security on (the security scan stage needs it) |
+| Security gating access | `SP-AZ-AIP-FINOPS-DEV` (the DEV service connection's identity) added to the project with the repository permission **Advanced Security: View alerts** (the gating stage reads the open alerts with it) |
 
 ## Checks after the first run
 
@@ -95,8 +113,6 @@ once, naming the pool it can't find. To set up an environment:
    `devops/pipelines/finops/deploy-finops-qa.yml` (or `-prod.yml`) > **Save** (not Run), and rename it (for example
    `aip-finops-report-qa`). On the first run, permit the pipeline to use the pool, the service connection and the
    environment.
-
-ACC's pipelines also run a security-gating stage before the build; it can be added here once its template is agreed.
 
 Before merging the feature branch into `main`, remove the temporary feature-branch entry from the DEV release's
 condition in `deploy-finops-dev.yml`.

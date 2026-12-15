@@ -11,6 +11,7 @@ Functions in this one app (the logic is in report/endpoints.py):
 
 Access: send_now and report need the function key (x-functions-key header or ?code=). Email settings: report/mailer.py.
 """
+
 import json
 
 import azure.functions as func
@@ -29,18 +30,33 @@ def _body(req: func.HttpRequest) -> dict:
 
 
 def _http(r: endpoints.Response) -> func.HttpResponse:
-    return func.HttpResponse(r.body, status_code=r.status, mimetype=r.mimetype, headers=r.headers)
+    return func.HttpResponse(
+        r.body, status_code=r.status, mimetype=r.mimetype, headers=r.headers
+    )
 
 
 def _no_bundle() -> func.HttpResponse:
     """The run stops when the CA bundle can't be created (as in DSP); the reason is in the log."""
-    return func.HttpResponse(json.dumps({"error": f"The custom CA bundle couldn't be created ({tls.STATUS['error']}).",
-                                         "kind": "certificate"}), status_code=500, mimetype="application/json")
+    return func.HttpResponse(
+        json.dumps(
+            {
+                "error": f"The custom CA bundle couldn't be created ({tls.STATUS['error']}).",
+                "kind": "certificate",
+            }
+        ),
+        status_code=500,
+        mimetype="application/json",
+    )
 
 
-@app.timer_trigger(schedule="%REPORT_SCHEDULE%", arg_name="timer", run_on_startup=False, use_monitor=True)
+@app.timer_trigger(
+    schedule="%REPORT_SCHEDULE%",
+    arg_name="timer",
+    run_on_startup=False,
+    use_monitor=True,
+)
 def scheduled_report(timer: func.TimerRequest) -> None:
-    if tls.use_ca_bundle() is None:      # as in DSP: logged, and the run stops
+    if tls.use_ca_bundle() is None:  # as in DSP: logged, and the run stops
         return
     endpoints.scheduled(past_due=timer.past_due)
 

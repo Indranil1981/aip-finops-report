@@ -4,11 +4,14 @@ The endpoints return ReportError as JSON ({"error", "kind", "hint"}); the schedu
 failure alert fires. Azure exceptions are recognised by class name and attributes, so this module needs no Azure
 packages (and the tests can use stand-ins).
 """
+
 from __future__ import annotations
 
 
 class ReportError(Exception):
-    def __init__(self, message: str, status: int = 500, hint: str = "", kind: str = "error"):
+    def __init__(
+        self, message: str, status: int = 500, hint: str = "", kind: str = "error"
+    ):
         super().__init__(message)
         self.message, self.status, self.hint, self.kind = message, status, hint, kind
 
@@ -23,11 +26,21 @@ def _names(exc: BaseException) -> set:
     return {c.__name__ for c in type(exc).__mro__}
 
 
-NETWORK = {"ServiceRequestError", "ServiceRequestTimeoutError", "ServiceResponseError", "ServiceResponseTimeoutError",
-           "ConnectionError", "TimeoutError", "gaierror", "IncompleteReadError"}
+NETWORK = {
+    "ServiceRequestError",
+    "ServiceRequestTimeoutError",
+    "ServiceResponseError",
+    "ServiceResponseTimeoutError",
+    "ConnectionError",
+    "TimeoutError",
+    "gaierror",
+    "IncompleteReadError",
+}
 
 
-def explain_storage(exc: BaseException, account: str, container: str, action: str) -> ReportError:
+def explain_storage(
+    exc: BaseException, account: str, container: str, action: str
+) -> ReportError:
     """Turns an exception from listing (action "list") or reading ("read") the export into a ReportError."""
     names = _names(exc)
     status = getattr(exc, "status_code", None)
@@ -38,38 +51,62 @@ def explain_storage(exc: BaseException, account: str, container: str, action: st
         if action == "read" and code != "ContainerNotFound":
             return ReportError(
                 "An export file disappeared while it was being read: the export may be running (it replaces its "
-                "files). Try again in a few minutes.", 503, kind="export-changing")
+                "files). Try again in a few minutes.",
+                503,
+                kind="export-changing",
+            )
         return ReportError(
-            f"The export {where} doesn't exist.", 500, kind="storage-not-found",
+            f"The export {where} doesn't exist.",
+            500,
+            kind="storage-not-found",
             hint="Check EXPORTS_ACCOUNT_URL and EXPORTS_CONTAINER, and that the Cost Management export writes to "
-                 "this container.")
-    if names & {"CredentialUnavailableError", "ClientAuthenticationError"} and status != 403:
+            "this container.",
+        )
+    if (
+        names & {"CredentialUnavailableError", "ClientAuthenticationError"}
+        and status != 403
+    ):
         return ReportError(
-            "The Function App couldn't sign in with its managed identity to read the export.", 500, kind="identity",
-            hint="Check Settings > Identity on the Function App: the system-assigned identity must be On.")
+            "The Function App couldn't sign in with its managed identity to read the export.",
+            500,
+            kind="identity",
+            hint="Check Settings > Identity on the Function App: the system-assigned identity must be On.",
+        )
     if status == 403 or code.startswith("Authorization"):
         if code == "AuthorizationFailure":
             return ReportError(
                 f"Azure Storage refused access to the export {where} (AuthorizationFailure): its firewall may be "
-                "blocking the Function App's network.", 500, kind="storage-access",
+                "blocking the Function App's network.",
+                500,
+                kind="storage-access",
                 hint="Check the storage account's networking: private endpoint approved, and the Function App's "
-                     "virtual network integration in place.")
+                "virtual network integration in place.",
+            )
         return ReportError(
-            f"The Function App's identity isn't allowed to read the export {where} ({code or 'HTTP 403'}).", 500,
+            f"The Function App's identity isn't allowed to read the export {where} ({code or 'HTTP 403'}).",
+            500,
             kind="storage-access",
-            hint="Grant the Function App's managed identity Storage Blob Data Reader on the exports container.")
+            hint="Grant the Function App's managed identity Storage Blob Data Reader on the exports container.",
+        )
     if names & NETWORK:
         return ReportError(
-            f"The Function App couldn't reach the storage account for the export ({type(exc).__name__}).", 503,
+            f"The Function App couldn't reach the storage account for the export ({type(exc).__name__}).",
+            503,
             kind="storage-network",
             hint="Check the Function App's virtual network integration, and the storage account's private endpoint "
-                 "and DNS (privatelink.blob.core.windows.net).")
+            "and DNS (privatelink.blob.core.windows.net).",
+        )
     if "HttpResponseError" in names or status:
         return ReportError(
-            f"Azure Storage returned an error while reading the export ({status or ''} {code}).".replace("( ", "("),
-            502, kind="storage")
+            f"Azure Storage returned an error while reading the export ({status or ''} {code}).".replace(
+                "( ", "("
+            ),
+            502,
+            kind="storage",
+        )
     return ReportError(
-        f"Reading the export failed ({type(exc).__name__}: {exc}).", 500, kind="storage")
+        f"Reading the export failed ({type(exc).__name__}: {exc}).", 500, kind="storage"
+    )
 
 
 class ExplainingStore:

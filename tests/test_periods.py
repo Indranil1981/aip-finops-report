@@ -9,7 +9,7 @@ class Periods(unittest.TestCase):
     def test_previous_month_including_year_boundary(self):
         self.assertEqual(resolve("previous-month", date(2026, 12, 2)), "2026-11")
         self.assertEqual(resolve("previous-month", date(2027, 1, 1)), "2026-12")
-        self.assertEqual(resolve(None, date(2026, 3, 31)), "2026-02")       # default
+        self.assertEqual(resolve(None, date(2026, 3, 31)), "2026-02")  # default
 
     def test_month_to_date_and_explicit(self):
         self.assertEqual(resolve("month-to-date", date(2026, 12, 15)), "2026-12")

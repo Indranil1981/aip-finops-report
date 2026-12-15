@@ -5,6 +5,7 @@ which installs requirements.txt in Azure:
   az functionapp deployment source config-zip -g RG-AZEU-AIP-FINOPS-DEV -n func-azeu-aip-finops-dev \
     --src dist/func-azeu-aip-finops-dev-package.zip --build-remote true
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,7 +22,10 @@ def ignored(rel: Path, patterns: list[str]) -> bool:
 
 
 def build(out: Path) -> tuple[Path, int]:
-    patterns = [l.strip() for l in (API / ".funcignore").read_text().splitlines() if l.strip() and not l.startswith("#")]
+    lines = (API / ".funcignore").read_text().splitlines()
+    patterns = [
+        line.strip() for line in lines if line.strip() and not line.startswith("#")
+    ]
     patterns += ["local.settings*.json", "*.xlsx"]
     out.parent.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -36,7 +40,9 @@ def build(out: Path) -> tuple[Path, int]:
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--out", default=str(ROOT / "dist" / "func-azeu-aip-finops-dev-package.zip"))
+    p.add_argument(
+        "--out", default=str(ROOT / "dist" / "func-azeu-aip-finops-dev-package.zip")
+    )
     a = p.parse_args()
     path, n = build(Path(a.out))
     print(f"wrote {path} ({n} files, {path.stat().st_size:,} bytes)")

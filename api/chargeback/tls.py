@@ -11,6 +11,7 @@ If the bundle can't be created, it logs the error and the run stops, as in DSP.
 Differences from DSP's code: the shipped folder is read too, and each certificate is added as PEM. A bundle is a PEM
 (text) file, and OpenSSL silently skips raw DER (binary) data in it, so DSP's unconverted .der files aren't trusted.
 """
+
 from __future__ import annotations
 
 import logging
@@ -22,28 +23,41 @@ log = logging.getLogger("aip.finops.report")
 
 SYSTEM_CA = "/usr/lib/ssl/cert.pem"
 CUSTOM_CA_DIR = "/var/ssl/certs"
-SHIPPED_CA_DIR = str(Path(__file__).resolve().parents[1] / "certs")   # api/certs, in the code package
+SHIPPED_CA_DIR = str(
+    Path(__file__).resolve().parents[1] / "certs"
+)  # api/certs, in the code package
 SHIPPED_SUFFIXES = (".pem", ".crt", ".cer", ".der")
 OUTPUT_PATH = "/tmp/ca-bundle.pem"
-STATUS = {"extraCertificates": 0, "error": None}                    # the last build; used in notes and /api/health
+STATUS = {
+    "extraCertificates": 0,
+    "error": None,
+}  # the last build; used in notes and /api/health
 
 
 def _as_pem(data: bytes) -> bytes:
     if b"-----BEGIN CERTIFICATE-----" in data:
-        return data.strip()                                          # already PEM
-    return ssl.DER_cert_to_PEM_cert(data).encode("ascii").strip()    # DER (binary) -> PEM
+        return data.strip()  # already PEM
+    return ssl.DER_cert_to_PEM_cert(data).encode("ascii").strip()  # DER (binary) -> PEM
 
 
 def _company_certs(custom_ca_dir: str, shipped_ca_dir: str) -> list:
     certs = sorted(Path(custom_ca_dir).glob("*.der"))
     shipped = Path(shipped_ca_dir)
     if shipped.is_dir():
-        certs += sorted(f for f in shipped.iterdir() if f.is_file() and f.suffix.lower() in SHIPPED_SUFFIXES)
+        certs += sorted(
+            f
+            for f in shipped.iterdir()
+            if f.is_file() and f.suffix.lower() in SHIPPED_SUFFIXES
+        )
     return certs
 
 
-def build_ca_bundle(system_ca: str = SYSTEM_CA, custom_ca_dir: str = CUSTOM_CA_DIR,
-                    output_path: str = OUTPUT_PATH, shipped_ca_dir: str = SHIPPED_CA_DIR) -> str:
+def build_ca_bundle(
+    system_ca: str = SYSTEM_CA,
+    custom_ca_dir: str = CUSTOM_CA_DIR,
+    output_path: str = OUTPUT_PATH,
+    shipped_ca_dir: str = SHIPPED_CA_DIR,
+) -> str:
     log.info("Creating custom CA bundle")
     certs = _company_certs(custom_ca_dir, shipped_ca_dir)
     with open(output_path, "wb") as f_out:
@@ -55,7 +69,9 @@ def build_ca_bundle(system_ca: str = SYSTEM_CA, custom_ca_dir: str = CUSTOM_CA_D
         for cert in certs:
             with open(cert, "rb") as f:
                 f_out.write(b"\n")
-                f_out.write(_as_pem(f.read()))                       # DSP writes f.read() as is (DER isn't read)
+                f_out.write(
+                    _as_pem(f.read())
+                )  # DSP writes f.read() as is (DER isn't read)
                 f_out.write(b"\n")
     STATUS["extraCertificates"] = len(certs)
     return output_path
@@ -65,7 +81,9 @@ def use_ca_bundle() -> str | None:
     """What DSP's function does before its calls. Returns the bundle's path, or None if it couldn't be created
     (the caller then stops its run)."""
     try:
-        ca_bundle_path = build_ca_bundle(SYSTEM_CA, CUSTOM_CA_DIR, OUTPUT_PATH, SHIPPED_CA_DIR)
+        ca_bundle_path = build_ca_bundle(
+            SYSTEM_CA, CUSTOM_CA_DIR, OUTPUT_PATH, SHIPPED_CA_DIR
+        )
     except Exception as err:  # noqa: BLE001 - logged; the run stops
         log.error("ERROR during creation of custom CA bundle")
         log.error("ERROR: %s", err)
@@ -87,7 +105,9 @@ def issuer_of(host: str, port: int = 443, timeout: float = 5.0) -> str | None:
     authority a TLS-inspecting proxy uses. Returns None if it can't be read. Used only to explain a failed check."""
     try:
         import socket
+
         from cryptography import x509
+
         ctx = ssl.create_default_context()
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
         with socket.create_connection((host, port), timeout=timeout) as sock:

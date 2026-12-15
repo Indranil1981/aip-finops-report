@@ -3,6 +3,7 @@
 Only standard FOCUS columns are used (plus x_ResourceGroupName, a Microsoft extension), so the code keeps
 working across export schema versions.
 """
+
 from __future__ import annotations
 
 import csv
@@ -17,17 +18,17 @@ GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 @dataclass(frozen=True)
 class CostRow:
-    period: str            # YYYY-MM, from ChargePeriodStart
-    cost: float            # EffectiveCost or BilledCost
+    period: str  # YYYY-MM, from ChargePeriodStart
+    cost: float  # EffectiveCost or BilledCost
     currency: str
-    subscription_id: str   # lower-case GUID, from SubAccountId
+    subscription_id: str  # lower-case GUID, from SubAccountId
     resource_id: str
     resource_name: str
     resource_type: str
     service_name: str
     resource_group: str
     charge_category: str
-    tags: dict             # keys lower-cased; values stripped
+    tags: dict  # keys lower-cased; values stripped
 
 
 def parse_tags(raw) -> dict:

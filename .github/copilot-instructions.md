@@ -19,4 +19,4 @@ This repository produces the AI Platform chargeback report as an Excel workbook,
 5. No secrets in files or settings: SMTP credentials are Key Vault references; the function key is never committed.
 6. Workbook totals are formulas stored with their values (`write_formula(..., value)` in `report/workbook.py`, which
    uses openpyxl: xlsxwriter is refused by the company proxy); the statement must reconcile to the export total.
-7. Run the tests before proposing a change: `python -m unittest discover -s tests -v`.
+7. Run the tests and code checks before proposing a change: `uv run pytest` and `uv run ruff check .`.

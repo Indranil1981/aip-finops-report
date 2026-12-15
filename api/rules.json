@@ -19,10 +19,12 @@
   "foundryProjectTag": "project",
   "foundryProjects": {
     "proj-azeu-aip-acc-dev": "acc",
-    "proj-azeu-aip-tst-dev": "tst"
+    "proj-azeu-aip-tst-dev": "tst",
+    "proj-azeu-aip-shd-dev": "shared"
   },
   "foundryAgentTag": "agent.name",
   "foundryAgents": {},
+  "sharedByDesign": [],
   "usageMapping": [
     {
       "contains": "acc-cae",

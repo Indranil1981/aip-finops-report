@@ -9,12 +9,14 @@ Output, per shared resource name: {"signal": "...", "units": {usage key: amount}
 (container, index, resource ID) to use cases with rules.json "usageMapping". The Azure calls are a thin layer
 (azure-monitor-query, managed identity); the aggregation below is plain Python and unit-tested.
 """
+
 from __future__ import annotations
 
 import calendar
 import logging
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 log = logging.getLogger("aip.finops.report")
 
@@ -33,9 +35,9 @@ LAW_QUERY = (
 
 def period_bounds(period: str) -> tuple[datetime, datetime]:
     year, month = (int(x) for x in period.split("-"))
-    start = datetime(year, month, 1, tzinfo=timezone.utc)
+    start = datetime(year, month, 1, tzinfo=UTC)
     end = start + timedelta(days=calendar.monthrange(year, month)[1])
-    return start, min(end, datetime.now(timezone.utc))
+    return start, min(end, datetime.now(UTC))
 
 
 def resource_name(resource_id: str) -> str:
@@ -51,17 +53,103 @@ def aggregate_rows(rows) -> dict:
     return dict(out)
 
 
-def aggregate_metric(metric_result, dimension: str) -> dict:
-    """Sums an azure-monitor-query metrics result into {dimension value: total}."""
+def aggregate_metric(
+    metric_result, dimension, value: str = "total", metric_name: str = ""
+) -> dict:
+    """Sums an azure-monitor-query metrics result into {key: sum of the data points' value}. dimension: one name, or
+    several (for example ("DatabaseName", "CollectionName")), whose values are joined with "/" (a missing value is
+    left out). value: the aggregation to sum ("total", "maximum"); metric_name: only that metric, if given."""
+    dims = (dimension,) if isinstance(dimension, str) else tuple(dimension)
     out = defaultdict(float)
     for metric in getattr(metric_result, "metrics", []) or []:
+        if (
+            metric_name
+            and str(getattr(metric, "name", "")).lower() != metric_name.lower()
+        ):
+            continue
         for series in getattr(metric, "timeseries", []) or []:
-            meta = {str(k).lower(): v for k, v in (getattr(series, "metadata_values", {}) or {}).items()}
-            key = meta.get(dimension.lower())
+            meta = {
+                str(k).lower(): v
+                for k, v in (getattr(series, "metadata_values", {}) or {}).items()
+            }
+            key = "/".join(str(meta[d.lower()]) for d in dims if meta.get(d.lower()))
             if not key:
                 continue
-            out[str(key)] += sum((getattr(p, "total", 0) or 0) for p in (getattr(series, "data", []) or []))
+            out[str(key)] += sum(
+                (getattr(p, value, 0) or 0) for p in (getattr(series, "data", []) or [])
+            )
     return {k: v for k, v in out.items() if v > 0}
+
+
+SHARED_TYPES = {
+    "microsoft.documentdb/databaseaccounts": "cosmos",
+    "microsoft.search/searchservices": "search",
+    "microsoft.cognitiveservices/accounts": "foundry",
+}
+
+
+def discover_shared(rows) -> dict:
+    """The shared resources to measure, from the cost data: resources tagged workloadid = platform-shared and
+    chargebackmodel = shared-consumption (tagging standard, section 4.12), by kind. Rows are this report's environment
+    only, so each environment finds its own. {"cosmos": [resource IDs], "search": [names], "foundry": [resource IDs]}"""
+    found = {"cosmos": {}, "search": {}, "foundry": {}}
+    for row in rows:
+        kind = SHARED_TYPES.get((row.resource_type or "").lower())
+        tags = {k: str(v).strip().lower() for k, v in (row.tags or {}).items()}
+        if (
+            not kind
+            or tags.get("workloadid") != "platform-shared"
+            or tags.get("chargebackmodel") != "shared-consumption"
+        ):
+            continue
+        rid = row.resource_id or ""
+        found[kind].setdefault(
+            rid.lower(), resource_name(rid) if kind == "search" else rid
+        )
+    return {k: sorted(v.values()) for k, v in found.items()}
+
+
+SEARCH_API = "2024-07-01"
+
+
+def index_sizes(service: str, get_json) -> dict:
+    """{index name: bytes} for one AI Search service: each index's storage plus its vector index (the service's
+    partition capacity is what indexes occupy). get_json(url) calls the service with the app's identity."""
+    base = f"https://{service}.search.windows.net"
+    names = [
+        i["name"]
+        for i in get_json(f"{base}/indexes?api-version={SEARCH_API}&$select=name").get(
+            "value", []
+        )
+    ]
+    sizes = {}
+    for name in names:
+        stats = get_json(
+            f"{base}/indexes/{quote(name, safe='')}/stats?api-version={SEARCH_API}"
+        )
+        sizes[name] = (stats.get("storageSize") or 0) + (
+            stats.get("vectorIndexSize") or 0
+        )
+    return sizes
+
+
+AUTOSCALE_RATE = (
+    1.5  # autoscale RU/s are billed at 1.5 times the standard (manual) rate
+)
+
+
+def billed_capacity(metric_result, dims=("DatabaseName", "CollectionName")) -> dict:
+    """{database/container: billed throughput weight} from the ProvisionedThroughput and AutoscaleMaxThroughput metrics
+    at hourly grain. ProvisionedThroughput is the RU/s billed each hour (manual: the RU/s set; autoscale: the highest
+    RU/s scaled to in the hour); summed over the hours it gives RU/s-hours, and autoscale containers (those with an
+    AutoscaleMaxThroughput) are weighted by the autoscale rate, as the throughput meter bills them."""
+    hours = aggregate_metric(metric_result, dims, "maximum", "ProvisionedThroughput")
+    autoscale = aggregate_metric(
+        metric_result, dims, "maximum", "AutoscaleMaxThroughput"
+    )
+    return {
+        k: v * (AUTOSCALE_RATE if autoscale.get(k) else 1.0) for k, v in hours.items()
+    }
 
 
 def short_reason(exc: BaseException, access_hint: str = "", host: str = "") -> str:
@@ -70,30 +158,69 @@ def short_reason(exc: BaseException, access_hint: str = "", host: str = "") -> s
     names = {c.__name__ for c in type(exc).__mro__}
     text = str(exc)
     status = getattr(exc, "status_code", None)
-    if names & {"SSLError", "SSLCertVerificationError"} or "CERTIFICATE_VERIFY_FAILED" in text:
+    if (
+        names & {"SSLError", "SSLCertVerificationError"}
+        or "CERTIFICATE_VERIFY_FAILED" in text
+    ):
         from chargeback import tls
+
         issuer = tls.issuer_of(host) if host else None
-        received = f" (the certificate received from {host} was issued by '{issuer}')" if issuer else ""
+        received = (
+            f" (the certificate received from {host} was issued by '{issuer}')"
+            if issuer
+            else ""
+        )
         if tls.STATUS["extraCertificates"]:
-            return "certificate check failed although the company certificate is loaded" + received
-        return "the company proxy's certificate isn't trusted; add it to api/certs" + received
-    if status in (401, 403) or names & {"ClientAuthenticationError", "CredentialUnavailableError"} or \
-            any(w in text for w in ("AuthorizationFailed", "InsufficientAccessError", "Forbidden")):
-        return "access refused" + (f": the app's identity needs {access_hint}" if access_hint else "")
+            return (
+                "certificate check failed although the company certificate is loaded"
+                + received
+            )
+        return (
+            "the company proxy's certificate isn't trusted; add it to api/certs"
+            + received
+        )
+    if (
+        status in (401, 403)
+        or names & {"ClientAuthenticationError", "CredentialUnavailableError"}
+        or any(
+            w in text
+            for w in ("AuthorizationFailed", "InsufficientAccessError", "Forbidden")
+        )
+    ):
+        return "access refused" + (
+            f": the app's identity needs {access_hint}" if access_hint else ""
+        )
     if any(w in text for w in ("BadArgumentError", "SemanticError", "SyntaxError")):
         return "Log Analytics rejected the query"
-    if status == 404 or any(w in text for w in ("ResourceNotFound", "WorkspaceNotFound", "PathNotFound")):
+    if status == 404 or any(
+        w in text for w in ("ResourceNotFound", "WorkspaceNotFound", "PathNotFound")
+    ):
         return "not found: check the USAGE_* settings"
-    if names & {"ServiceRequestError", "ServiceResponseError", "ConnectionError", "TimeoutError", "gaierror"} or \
-            "timed out" in text:
+    if (
+        names
+        & {
+            "ServiceRequestError",
+            "ServiceResponseError",
+            "ConnectionError",
+            "TimeoutError",
+            "gaierror",
+        }
+        or "timed out" in text
+    ):
         return "Azure Monitor couldn't be reached"
     return type(exc).__name__
 
 
-def _not_collected(notes: list, what: str, exc: BaseException, access_hint: str, host: str = "") -> None:
-    notes.append(f"{what} usage not collected ({short_reason(exc, access_hint, host)}); its cost was split by the agreed "
-                 "rule.")
-    log.warning("%s usage not collected (%s): %s", what, type(exc).__name__, exc, exc_info=exc)
+def _not_collected(
+    notes: list, what: str, exc: BaseException, access_hint: str, host: str = ""
+) -> None:
+    notes.append(
+        f"{what} usage not collected ({short_reason(exc, access_hint, host)}); its cost was split by the agreed "
+        "rule."
+    )
+    log.warning(
+        "%s usage not collected (%s): %s", what, type(exc).__name__, exc, exc_info=exc
+    )
 
 
 def _rows(resp, notes: list, what: str) -> list:
@@ -102,51 +229,234 @@ def _rows(resp, notes: list, what: str) -> list:
     if tables is None:
         tables = getattr(resp, "partial_data", None) or []
         error = getattr(resp, "partial_error", None)
-        notes.append(f"{what} usage partially collected; the rest of its cost was split by the agreed rule.")
+        notes.append(
+            f"{what} usage partially collected; the rest of its cost was split by the agreed rule."
+        )
         log.warning("%s usage partially collected: %s", what, error)
     return [(r[0], r[1]) for t in tables for r in t.rows]
 
 
-def collect(settings, period: str, metrics_client=None, logs_client=None) -> tuple[dict, list]:
+COSMOS_MAX_SERIES = 1000  # database/container pairs per account read from Azure Monitor (its default is 10)
+PROJECTS_API = "https://management.azure.com{account}/projects?api-version=2025-06-01"
+
+
+def list_projects(account_id: str, get_json) -> dict:
+    """{internal ID without dashes: project name} for one Foundry account (Azure Resource Manager, read-only).
+    The agent service names a project's Cosmos DB containers after its internal ID. get_json(url) returns the parsed
+    response; nextLink pages are followed."""
+    projects, url = {}, PROJECTS_API.format(account=account_id.rstrip("/"))
+    while url:
+        page = get_json(url)
+        for p in page.get("value", []):
+            internal = (
+                str((p.get("properties") or {}).get("internalId") or "")
+                .replace("-", "")
+                .lower()
+            )
+            if internal:
+                projects[internal] = str(p.get("name", "")).split("/")[-1].lower()
+        url = page.get("nextLink")
+    return projects
+
+
+def collect(
+    settings,
+    period: str,
+    metrics_client=None,
+    logs_client=None,
+    projects_lister=None,
+    index_reader=None,
+) -> tuple[dict, list]:
     """Returns (usage, notes). Each configured signal is collected independently; a failure is noted, not raised."""
     start, end = period_bounds(period)
     usage, notes = {}, []
     for rid in settings.usage_cosmos_account_ids:
         try:
-            result = metrics_client.query_resource(rid, metric_names=["TotalRequestUnits"], timespan=(start, end),
-                                                   granularity=timedelta(days=1), aggregations=["Total"],
-                                                   filter="CollectionName eq '*'")
-            usage[resource_name(rid)] = {"signal": "Cosmos DB request units per container",
-                                         "units": aggregate_metric(result, "CollectionName")}
+            # max_results: with a filter, Azure Monitor returns only the top 10 series unless told otherwise
+            result = metrics_client.query_resource(
+                rid,
+                metric_names=["TotalRequestUnits"],
+                timespan=(start, end),
+                granularity=timedelta(days=1),
+                aggregations=["Total"],
+                filter="DatabaseName eq '*' and CollectionName eq '*'",
+                max_results=COSMOS_MAX_SERIES,
+            )
+            consumed = aggregate_metric(result, ("DatabaseName", "CollectionName"))
+            usage[resource_name(rid)] = {
+                "signal": "Cosmos DB request units consumed per database and container",
+                "units": consumed,
+            }
         except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
-            _not_collected(notes, f"Cosmos DB ({resource_name(rid)})", exc, "Monitoring Reader on the Cosmos DB account",
-                           "management.azure.com")
-    if settings.usage_law_workspace_id:
-        for name in settings.usage_search_services:
+            _not_collected(
+                notes,
+                f"Cosmos DB ({resource_name(rid)})",
+                exc,
+                "Monitoring Reader on the Cosmos DB account",
+                "management.azure.com",
+            )
+            continue
+        # The account is billed for the throughput each container reserves, used or not: split by that when available.
+        try:
+            capacity = billed_capacity(
+                metrics_client.query_resource(
+                    rid,
+                    metric_names=["ProvisionedThroughput", "AutoscaleMaxThroughput"],
+                    timespan=(start, end),
+                    granularity=timedelta(hours=1),
+                    aggregations=["Maximum"],
+                    filter="DatabaseName eq '*' and CollectionName eq '*'",
+                    max_results=COSMOS_MAX_SERIES,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
+            capacity = {}
+            notes.append(
+                f"Cosmos DB ({resource_name(rid)}) billed throughput not read ({short_reason(exc)}); "
+                "split by request units consumed instead."
+            )
+            log.warning(
+                "Cosmos DB billed throughput not read (%s): %s",
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+            )
+        if capacity:
+            usage[resource_name(rid)] = {
+                "signal": "Cosmos DB billed throughput per database and container "
+                "(RU/s-hours; autoscale at 1.5x)",
+                "units": capacity,
+                "consumed": consumed,
+            }
+    # AI Search: by index size when the service can be read (its cost is fixed capacity, which indexes occupy); else
+    # by search queries per index from its logs; else the agreed rule. Each fallback is noted with its reason.
+    for name in settings.usage_search_services:
+        if index_reader:
             try:
-                resp = logs_client.query_workspace(settings.usage_law_workspace_id, SEARCH_QUERY.format(name=name),
-                                                   timespan=(start, end))
-                rows = _rows(resp, notes, f"AI Search ({name})")
-                usage[name] = {"signal": "AI Search queries per index", "units": aggregate_rows(rows)}
+                sizes = index_reader(name)
+                usage[name] = {
+                    "signal": "AI Search index storage (bytes, vectors included)",
+                    "units": {k: v for k, v in sizes.items() if v and v > 0},
+                }
+                continue
             except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
-                _not_collected(notes, f"AI Search ({name})", exc, "Log Analytics Reader on the workspace",
-                               "api.loganalytics.io")
+                then = (
+                    "split by search queries instead"
+                    if settings.usage_law_workspace_id
+                    else "split by the agreed rule"
+                )
+                notes.append(
+                    f"AI Search ({name}) index sizes not read "
+                    f"({short_reason(exc, 'Search Service Contributor on the search service')}); {then}."
+                )
+                log.warning(
+                    "AI Search index sizes not read (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                    exc_info=exc,
+                )
+        if settings.usage_law_workspace_id:
+            try:
+                resp = logs_client.query_workspace(
+                    settings.usage_law_workspace_id,
+                    SEARCH_QUERY.format(name=name),
+                    timespan=(start, end),
+                )
+                rows = _rows(resp, notes, f"AI Search ({name})")
+                usage[name] = {
+                    "signal": "AI Search queries per index",
+                    "units": aggregate_rows(rows),
+                }
+            except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
+                _not_collected(
+                    notes,
+                    f"AI Search ({name})",
+                    exc,
+                    "Log Analytics Reader on the workspace",
+                    "api.loganalytics.io",
+                )
+    if settings.usage_law_workspace_id:
         if settings.usage_law_resource_name:
             try:
-                resp = logs_client.query_workspace(settings.usage_law_workspace_id, LAW_QUERY, timespan=(start, end))
+                resp = logs_client.query_workspace(
+                    settings.usage_law_workspace_id, LAW_QUERY, timespan=(start, end)
+                )
                 rows = _rows(resp, notes, "Log Analytics")
-                usage[settings.usage_law_resource_name] = {"signal": "Log Analytics billable data per source resource",
-                                                           "units": aggregate_rows(rows)}
+                usage[settings.usage_law_resource_name] = {
+                    "signal": "Log Analytics billable data per source resource",
+                    "units": aggregate_rows(rows),
+                }
             except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
-                _not_collected(notes, "Log Analytics", exc, "Log Analytics Reader on the workspace", "api.loganalytics.io")
+                _not_collected(
+                    notes,
+                    "Log Analytics",
+                    exc,
+                    "Log Analytics Reader on the workspace",
+                    "api.loganalytics.io",
+                )
+    cosmos = [
+        usage[resource_name(rid)]
+        for rid in settings.usage_cosmos_account_ids
+        if resource_name(rid) in usage
+    ]
+    if (
+        cosmos
+        and projects_lister
+        and getattr(settings, "usage_foundry_account_ids", ())
+    ):
+        projects = {}
+        for account in settings.usage_foundry_account_ids:
+            try:
+                projects.update(projects_lister(account))
+            except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
+                notes.append(
+                    f"Foundry projects of {resource_name(account)} not read ({short_reason(exc, 'Reader')}); "
+                    "agent storage can't be matched to projects, so it's split by the agreed rule."
+                )
+                log.warning(
+                    "Foundry projects of %s not read (%s): %s",
+                    account,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=exc,
+                )
+        for entry in cosmos:
+            entry["projects"] = projects
     return usage, notes
 
 
-def collect_from_env(settings, period: str) -> tuple[dict, list]:  # pragma: no cover - needs Azure
+def collect_from_env(
+    settings, period: str
+) -> tuple[dict, list]:  # pragma: no cover - needs Azure
     if not (settings.usage_cosmos_account_ids or settings.usage_law_workspace_id):
         return {}, []
     from azure.identity import DefaultAzureCredential
     from azure.monitor.query import LogsQueryClient, MetricsQueryClient
 
     cred = DefaultAzureCredential()
-    return collect(settings, period, MetricsQueryClient(cred), LogsQueryClient(cred))
+
+    def getter(scope):
+        def get_json(url):
+            import requests  # the Azure SDK's own dependency; uses REQUESTS_CA_BUNDLE
+
+            token = cred.get_token(scope).token
+            resp = requests.get(
+                url, headers={"Authorization": f"Bearer {token}"}, timeout=30
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        return get_json
+
+    arm, search = (
+        getter("https://management.azure.com/.default"),
+        getter("https://search.azure.com/.default"),
+    )
+    return collect(
+        settings,
+        period,
+        MetricsQueryClient(cred),
+        LogsQueryClient(cred),
+        projects_lister=lambda account: list_projects(account, arm),
+        index_reader=lambda service: index_sizes(service, search),
+    )

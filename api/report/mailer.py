@@ -13,6 +13,7 @@ never a code release (docs/email.md lists them all):
 
 Certificate checks on encrypted connections are always on, deliberately not configurable.
 """
+
 from __future__ import annotations
 
 import html
@@ -29,9 +30,17 @@ from email.utils import formataddr, formatdate, make_msgid
 
 XLSX_TYPE = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 SECURITY_MODES = ("starttls", "ssl", "none")
-DEFAULT_SUBJECT = "{prefix}: {period_label}{month_to_date}"
+DEFAULT_SUBJECT = "{prefix}{environment}: {period_label}{month_to_date}"  # environment: " (DEV)", or empty
 DEFAULT_FOOTER = "This email was sent automatically by the AI Platform FinOps report."
-SUBJECT_FIELDS = ("prefix", "period", "period_label", "month_to_date", "total", "currency")
+SUBJECT_FIELDS = (
+    "prefix",
+    "environment",
+    "period",
+    "period_label",
+    "month_to_date",
+    "total",
+    "currency",
+)
 
 
 class EmailNotConfigured(RuntimeError):
@@ -92,7 +101,7 @@ class MailSettings:
         return self.allowed_domains[0] if self.allowed_domains else ""
 
     @classmethod
-    def from_env(cls, env: dict | None = None) -> "MailSettings":
+    def from_env(cls, env: dict | None = None) -> MailSettings:
         e = os.environ if env is None else env
         errors = []
 
@@ -133,7 +142,9 @@ class MailSettings:
             cc=tuple(split_addresses(e.get("REPORT_CC"))),
             bcc=tuple(split_addresses(e.get("REPORT_BCC"))),
             reply_to=text("REPORT_REPLY_TO"),
-            allowed_domains=_domains(e.get("REPORT_ALLOWED_DOMAINS"), e.get("REPORT_ALLOWED_DOMAIN")),
+            allowed_domains=_domains(
+                e.get("REPORT_ALLOWED_DOMAINS"), e.get("REPORT_ALLOWED_DOMAIN")
+            ),
             subject_prefix=text("REPORT_SUBJECT_PREFIX", "AI Platform chargeback"),
             subject_template=text("REPORT_SUBJECT_TEMPLATE", DEFAULT_SUBJECT),
             intro=text("REPORT_INTRO"),
@@ -152,42 +163,68 @@ class MailSettings:
     def check(self) -> None:
         """Raises EmailNotConfigured naming every missing or invalid setting, before any work is done."""
         problems = list(self.parse_errors)
-        for name, value in (("SMTP_HOST", self.host), ("REPORT_SENDER", self.sender),
-                            ("REPORT_RECIPIENTS", self.recipients),
-                            ("REPORT_ALLOWED_DOMAINS (or REPORT_ALLOWED_DOMAIN)", self.allowed_domains)):
+        for name, value in (
+            ("SMTP_HOST", self.host),
+            ("REPORT_SENDER", self.sender),
+            ("REPORT_RECIPIENTS", self.recipients),
+            ("REPORT_ALLOWED_DOMAINS (or REPORT_ALLOWED_DOMAIN)", self.allowed_domains),
+        ):
             if not value:
                 problems.append(f"{name} is not set")
         if self.security not in SECURITY_MODES:
-            problems.append(f"SMTP_SECURITY must be one of {', '.join(SECURITY_MODES)}, not {self.security!r}")
+            problems.append(
+                f"SMTP_SECURITY must be one of {', '.join(SECURITY_MODES)}, not {self.security!r}"
+            )
         if not 0 < self.port < 65536:
             problems.append("SMTP_PORT must be a port number")
         if bool(self.username) != bool(self.password):
-            problems.append("SMTP_USERNAME and SMTP_PASSWORD must both be set, or both left empty")
-        for name, value, low, high in (("SMTP_TIMEOUT_SECONDS", self.timeout, 5, 300), ("SMTP_RETRIES", self.retries, 0, 5),
-                                       ("SMTP_RETRY_DELAY_SECONDS", self.retry_delay, 0, 300),
-                                       ("REPORT_MAX_NOTES", self.max_notes, 0, 100),
-                                       ("REPORT_MAX_ATTACHMENT_MB", self.max_attachment_mb, 0.1, 100)):
+            problems.append(
+                "SMTP_USERNAME and SMTP_PASSWORD must both be set, or both left empty"
+            )
+        for name, value, low, high in (
+            ("SMTP_TIMEOUT_SECONDS", self.timeout, 5, 300),
+            ("SMTP_RETRIES", self.retries, 0, 5),
+            ("SMTP_RETRY_DELAY_SECONDS", self.retry_delay, 0, 300),
+            ("REPORT_MAX_NOTES", self.max_notes, 0, 100),
+            ("REPORT_MAX_ATTACHMENT_MB", self.max_attachment_mb, 0.1, 100),
+        ):
             if not low <= value <= high:
                 problems.append(f"{name} must be between {low} and {high}")
         try:
-            used = {f for _, f, _, _ in string.Formatter().parse(self.subject_template) if f}
+            used = {
+                f for _, f, _, _ in string.Formatter().parse(self.subject_template) if f
+            }
         except ValueError as exc:
             used = set()
             problems.append(f"REPORT_SUBJECT_TEMPLATE is not valid ({exc})")
         unknown = used - set(SUBJECT_FIELDS)
         if unknown:
-            problems.append(f"REPORT_SUBJECT_TEMPLATE uses unknown placeholder(s) {sorted(unknown)}; "
-                            f"allowed: {', '.join('{' + f + '}' for f in SUBJECT_FIELDS)}")
-        if self.reply_to and not filter_recipients([self.reply_to], self.allowed_domains)[0]:
+            problems.append(
+                f"REPORT_SUBJECT_TEMPLATE uses unknown placeholder(s) {sorted(unknown)}; "
+                f"allowed: {', '.join('{' + f + '}' for f in SUBJECT_FIELDS)}"
+            )
+        if (
+            self.reply_to
+            and not filter_recipients([self.reply_to], self.allowed_domains)[0]
+        ):
             problems.append("REPORT_REPLY_TO must be in the allowed domains")
         if problems:
-            raise EmailNotConfigured("Email is not configured: " + "; ".join(problems) + ".")
+            raise EmailNotConfigured(
+                "Email is not configured: " + "; ".join(problems) + "."
+            )
 
 
 def filter_recipients(addresses, allowed_domains) -> tuple[list[str], list[str]]:
     """Keeps addresses in the allowed domains (case-insensitive, exact domain), without duplicates."""
-    domains = _domains(allowed_domains) if isinstance(allowed_domains, str) else \
-        tuple(d.strip().lstrip("@").lower() for d in (allowed_domains or ()) if d and d.strip())
+    domains = (
+        _domains(allowed_domains)
+        if isinstance(allowed_domains, str)
+        else tuple(
+            d.strip().lstrip("@").lower()
+            for d in (allowed_domains or ())
+            if d and d.strip()
+        )
+    )
     allowed, dropped, seen = [], [], set()
     for a in addresses:
         key = a.strip().lower()
@@ -206,13 +243,27 @@ def _money(value, currency: str) -> str:
 def subject(result, settings: MailSettings) -> str:
     rep = result.report
     return settings.subject_template.format(
-        prefix=settings.subject_prefix, period=result.period, period_label=result.period_label,
+        prefix=settings.subject_prefix,
+        period=result.period,
+        period_label=result.period_label,
+        environment=f" ({rep['environment']['environment'].upper()})"
+        if rep.get("environment")
+        else "",
         month_to_date=" (month to date)" if result.partial else "",
-        total=f"{rep['totals']['total']:,.2f}", currency=rep.get("currency", ""))
+        total=f"{rep['totals']['total']:,.2f}",
+        currency=rep.get("currency", ""),
+    )
 
 
-def build_message(result, settings: MailSettings, to: list[str], cc=(), bcc=(), attach: bool = True,
-                  no_attachment_reason: str = "") -> EmailMessage:
+def build_message(
+    result,
+    settings: MailSettings,
+    to: list[str],
+    cc=(),
+    bcc=(),
+    attach: bool = True,
+    no_attachment_reason: str = "",
+) -> EmailMessage:
     """The email: optional intro, a short summary in plain text and HTML, and the workbook attached (when allowed)."""
     rep, t = result.report, result.report["totals"]
     cur = rep.get("currency", "")
@@ -223,50 +274,80 @@ def build_message(result, settings: MailSettings, to: list[str], cc=(), bcc=(), 
         ("Kept by the platform", _money(t["platformBaseline"], cur)),
         ("Unattributed (missing tags)", _money(t["unattributed"], cur)),
     ]
-    status = "The statement reconciles with the Azure bill." if rep["reconciles"] else \
-        "WARNING: the statement does not reconcile with the Azure bill. See the Notes sheet."
+    status = (
+        "The statement reconciles with the Azure bill."
+        if rep["reconciles"]
+        else "WARNING: the statement does not reconcile with the Azure bill. See the Notes sheet."
+    )
     warnings, limit = rep.get("warnings", []), settings.max_notes
     shown = warnings[:limit]
-    attachment_line = "The workbook is attached." if attach else \
-        f"The workbook is not attached ({no_attachment_reason}). Ask the FinOps team for a copy, or download it from the report."
+    attachment_line = (
+        "The workbook is attached."
+        if attach
+        else f"The workbook is not attached ({no_attachment_reason}). Ask the FinOps team for a copy, or download it from the report."
+    )
 
-    text = ([settings.intro, ""] if settings.intro else []) + [f"AI Platform chargeback report for {result.period_label}{when}.", ""]
+    text = ([settings.intro, ""] if settings.intro else []) + [
+        f"AI Platform chargeback report for {result.period_label}{when}.",
+        "",
+    ]
     text += [f"{k}: {v}" for k, v in lines]
     text += ["", status]
     if warnings and limit:
         text += ["", f"Notes ({len(warnings)}):"] + [f"- {w}" for w in shown]
         if len(warnings) > len(shown):
-            text.append(f"- and {len(warnings) - len(shown)} more in the workbook's Notes sheet")
+            text.append(
+                f"- and {len(warnings) - len(shown)} more in the workbook's Notes sheet"
+            )
     elif warnings:
         text += ["", f"Notes: {len(warnings)}, listed in the workbook's Notes sheet."]
     text += ["", attachment_line]
     if settings.footer:
         text += ["", settings.footer]
 
-    rows = "".join(f"<tr><td style='padding:2px 12px 2px 0'>{html.escape(k)}</td>"
-                   f"<td style='padding:2px 0;text-align:right'><b>{html.escape(v)}</b></td></tr>" for k, v in lines)
+    rows = "".join(
+        f"<tr><td style='padding:2px 12px 2px 0'>{html.escape(k)}</td>"
+        f"<td style='padding:2px 0;text-align:right'><b>{html.escape(v)}</b></td></tr>"
+        for k, v in lines
+    )
     notes = ""
     if warnings and limit:
         items = "".join(f"<li>{html.escape(w)}</li>" for w in shown)
-        more = f"<li>and {len(warnings) - len(shown)} more in the workbook's Notes sheet</li>" if len(warnings) > len(shown) else ""
+        more = (
+            f"<li>and {len(warnings) - len(shown)} more in the workbook's Notes sheet</li>"
+            if len(warnings) > len(shown)
+            else ""
+        )
         notes = f"<p><b>Notes ({len(warnings)}):</b></p><ul>{items}{more}</ul>"
     elif warnings:
         notes = f"<p>Notes: {len(warnings)}, listed in the workbook's Notes sheet.</p>"
     intro_html = f"<p>{html.escape(settings.intro)}</p>" if settings.intro else ""
-    footer_html = f"<p style='color:#666;font-size:12px'>{html.escape(settings.footer)}</p>" if settings.footer else ""
-    body_html = (f"<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px'>{intro_html}"
-                 f"<p>AI Platform chargeback report for <b>{html.escape(result.period_label)}</b>{html.escape(when)}.</p>"
-                 f"<table>{rows}</table><p>{html.escape(status)}</p>{notes}"
-                 f"<p>{html.escape(attachment_line)}</p>{footer_html}</body></html>")
+    footer_html = (
+        f"<p style='color:#666;font-size:12px'>{html.escape(settings.footer)}</p>"
+        if settings.footer
+        else ""
+    )
+    body_html = (
+        f"<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px'>{intro_html}"
+        f"<p>AI Platform chargeback report for <b>{html.escape(result.period_label)}</b>{html.escape(when)}.</p>"
+        f"<table>{rows}</table><p>{html.escape(status)}</p>{notes}"
+        f"<p>{html.escape(attachment_line)}</p>{footer_html}</body></html>"
+    )
 
     msg = EmailMessage()
     msg["Subject"] = subject(result, settings)
-    msg["From"] = formataddr((settings.sender_name, settings.sender)) if settings.sender_name else settings.sender
+    msg["From"] = (
+        formataddr((settings.sender_name, settings.sender))
+        if settings.sender_name
+        else settings.sender
+    )
     msg["To"] = ", ".join(to)
     if cc:
         msg["Cc"] = ", ".join(cc)
     if bcc:
-        msg["Bcc"] = ", ".join(bcc)        # smtplib uses it for delivery and never transmits the header
+        msg["Bcc"] = ", ".join(
+            bcc
+        )  # smtplib uses it for delivery and never transmits the header
     if settings.reply_to:
         msg["Reply-To"] = settings.reply_to
     msg["Date"] = formatdate(localtime=False)
@@ -274,7 +355,12 @@ def build_message(result, settings: MailSettings, to: list[str], cc=(), bcc=(), 
     msg.set_content("\n".join(text))
     msg.add_alternative(body_html, subtype="html")
     if attach:
-        msg.add_attachment(result.content, maintype=XLSX_TYPE[0], subtype=XLSX_TYPE[1], filename=result.file_name)
+        msg.add_attachment(
+            result.content,
+            maintype=XLSX_TYPE[0],
+            subtype=XLSX_TYPE[1],
+            filename=result.file_name,
+        )
     return msg
 
 
@@ -284,8 +370,17 @@ def _temporary(exc: BaseException) -> bool:
         return False
     if isinstance(exc, smtplib.SMTPResponseException):
         return 400 <= exc.smtp_code < 500
-    return isinstance(exc, (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError, ConnectionError,
-                            TimeoutError, socket.timeout, socket.gaierror))
+    return isinstance(
+        exc,
+        (
+            smtplib.SMTPServerDisconnected,
+            smtplib.SMTPConnectError,
+            ConnectionError,
+            TimeoutError,
+            socket.timeout,
+            socket.gaierror,
+        ),
+    )
 
 
 def _send_once(message, settings, smtp_cls, smtp_ssl_cls) -> dict:
@@ -312,7 +407,7 @@ def _send_once(message, settings, smtp_cls, smtp_ssl_cls) -> dict:
             pass
         raise
     try:
-        conn.quit()                         # the message is already accepted: a failure here is not retried
+        conn.quit()  # the message is already accepted: a failure here is not retried
     except Exception:
         try:
             conn.close()
@@ -321,8 +416,13 @@ def _send_once(message, settings, smtp_cls, smtp_ssl_cls) -> dict:
     return refused
 
 
-def send(message: EmailMessage, settings: MailSettings, smtp_cls=smtplib.SMTP, smtp_ssl_cls=smtplib.SMTP_SSL,
-         sleep=time.sleep) -> dict:
+def send(
+    message: EmailMessage,
+    settings: MailSettings,
+    smtp_cls=smtplib.SMTP,
+    smtp_ssl_cls=smtplib.SMTP_SSL,
+    sleep=time.sleep,
+) -> dict:
     """Sends the message, retrying temporary failures (SMTP_RETRIES times, waiting SMTP_RETRY_DELAY_SECONDS, then
     longer each time). Returns the recipients the server refused ({} when all were accepted). Permanent failures, and
     temporary ones that outlast the retries, propagate, so the run is recorded as failed and the alert fires."""

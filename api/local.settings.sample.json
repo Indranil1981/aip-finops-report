@@ -11,6 +11,8 @@
     "USAGE_SEARCH_SERVICES": "srch-azeu-aip-shd-aif-dev",
     "USAGE_LAW_WORKSPACE_ID": "<workspace ID (GUID) of LAW-AZEU-AIP-SHD-DEV>",
     "USAGE_LAW_RESOURCE_NAME": "LAW-AZEU-AIP-SHD-DEV",
+    "REPORT_ENVIRONMENT": "dev",
+    "USAGE_FOUNDRY_ACCOUNT_IDS": "/subscriptions/<sub-id>/resourceGroups/RG-AZEU-AIP-SHD-DEV/providers/Microsoft.CognitiveServices/accounts/AIF-AZEU-AIP-SHD-DEV",
     "REPORT_SCHEDULE": "0 0 7 2 * *",
     "REPORT_PERIOD": "month-to-date",
     "REPORT_RECIPIENTS": "<first.last@infineum.com>",
