@@ -202,7 +202,10 @@ class AnEnvironmentsReport(unittest.TestCase):
         ws = openpyxl.load_workbook(io.BytesIO(res.content))["Summary"]
         cells = {str(c.value) for r in ws.iter_rows() for c in r if c.value is not None}
         self.assertIn("Environment", cells)
-        self.assertIn("DEV only (environment tag, else the name's suffix)", cells)
+        self.assertIn(
+            "DEV only (by resource group; else the environment tag, else the name's suffix)",
+            cells,
+        )
         self.assertIn("Left out: other environments", cells)
         self.assertIn("PROD 4.20, QA 12.30", cells)
         self.assertIn("Export total, all environments", cells)

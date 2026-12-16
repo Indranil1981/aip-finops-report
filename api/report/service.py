@@ -6,9 +6,10 @@ import base64
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
+from chargeback import environments
 from chargeback.build import latest_run_per_period, load_rows
 from chargeback.config import Rules, Settings
-from chargeback.engine import build_report
+from chargeback.engine import build_report, finding, platform_environment_fix
 
 from . import mailer, periods, workbook
 from .errors import ExplainingStore, ReportError
@@ -89,7 +90,11 @@ def _environment_findings(env: str, summary: dict, rules) -> list:
             f"{', '.join(allowed)})."
         )
     for other, cost in sorted(summary["otherEnvironments"].items()):
-        if allowed and other.lower() not in allowed:
+        if (
+            allowed
+            and other.lower() not in allowed
+            and other.lower() not in environments.NAMES
+        ):  # in no report
             out.append(
                 f"Environment '{other}' ({cost:.2f} left out of this report) isn't one of the standard's "
                 f"environments ({where}: {', '.join(allowed)})."
@@ -107,6 +112,82 @@ def _environment_findings(env: str, summary: dict, rules) -> list:
             f"{len(likely) - 10} more resource(s) without an environment tag look like {label} in the same way."
         )
     return out
+
+
+def _environment_finding_rows(env: str, summary: dict, rules) -> list:
+    """The environment call-outs of _environment_findings as table rows (finding, tag, found, expected, fix, section,
+    resources), for the Tag compliance and Tag findings sheets. Every likely resource is listed, not only ten."""
+    std = rules.tag_standard
+    key = env.lower()
+    allowed = std.get("allowedValues", {}).get("environment", [])
+    section = std.get("sections", {}).get("environment", "4.4")
+    rows = []
+    if allowed and key not in allowed:
+        rows.append(
+            finding(
+                "Value not in the standard (this report's environment)",
+                "environment",
+                key,
+                ", ".join(allowed),
+                platform_environment_fix(key),
+                section,
+                [],
+                cost=summary.get("included", 0.0),
+            )
+        )
+    for other, cost in sorted(summary["otherEnvironments"].items()):
+        # dev, qa and prod each have their own report, which calls out its own environment; a value that is none of
+        # them belongs to no report, so this one names its resources
+        if (
+            allowed
+            and other.lower() not in allowed
+            and other.lower() not in environments.NAMES
+        ):
+            listed = summary.get("otherEnvironmentResources", {}).get(other, [])
+            rows.append(
+                finding(
+                    "Environment value in no report (not in the standard, not DEV, QA or PROD)",
+                    "environment",
+                    other,
+                    ", ".join(allowed),
+                    "Use one of the standard's values",
+                    section,
+                    listed,
+                    cost=cost if not listed else None,
+                )
+            )
+    likely = [
+        x for x in summary.get("noEnvironmentLikely", []) if x["environment"] == key
+    ]
+    if likely:
+
+        def group(where):
+            return (
+                where[len("resource group ") :]
+                if where.startswith("resource group ")
+                else ""
+            )
+
+        rows.append(
+            finding(
+                "No environment tag",
+                "environment",
+                "None",
+                f"{key} (from its parent or resource group)",
+                f"Add environment = {key}",
+                section,
+                [
+                    {
+                        "resource": x["resource"],
+                        "resourceGroup": group(x["where"]),
+                        "cost": x["cost"],
+                        "expected": f"{key} (its {x['where']} ends in -{key})",
+                    }
+                    for x in likely
+                ],
+            )
+        )
+    return rows
 
 
 def generate(
@@ -130,12 +211,10 @@ def generate(
     folder, blobs = runs[period]
     with _export_files(period):
         rows = load_rows(store, blobs, rules, period, settings.subscription_ids)
-    env_summary, env_notes, env_findings, env_policy = None, [], [], []
+    env_summary, env_notes, env_findings, env_policy, env_rows = None, [], [], [], []
     if (
         settings.report_environment
     ):  # one subscription, three environments: keep this one's resources
-        from chargeback import environments
-
         rows, env_summary = environments.split(rows, settings.report_environment)
         env = settings.report_environment.upper()
         if not rows:
@@ -149,11 +228,13 @@ def generate(
                 for x in env_summary["noEnvironmentLargest"]
             )
             env_policy.append(
-                f"{env_summary['noEnvironment']:.2f} of cost has no environment (no environment tag, no "
-                f"-dev/-qa/-prod name suffix) and was left out of this {env} report. Largest: {largest}. "
+                f"{env_summary['noEnvironment']:.2f} of cost has no environment (its resource group names "
+                f"none, and no environment tag or -dev/-qa/-prod name suffix) and was left out of this "
+                f"{env} report. Largest: {largest}. "
                 "It appears in no environment's report, so it is charged to no one."
             )
         env_findings.extend(_environment_findings(env, env_summary, rules))
+        env_rows.extend(_environment_finding_rows(env, env_summary, rules))
     notes = []
     if usage is None and usage_collector is not None:
         try:
@@ -179,6 +260,10 @@ def generate(
     rep = build_report(rows, rules, period, usage or {})
     rep["warnings"].extend(env_notes + notes)
     rep["tagFindings"] = env_findings + rep.get("tagFindings", [])
+    rep["tagFindingTable"] = sorted(
+        env_rows + rep.get("tagFindingTable", []),
+        key=lambda f: (-abs(f["cost"]), f["finding"], f["tag"], f["found"]),
+    )
     rep["policy"] = env_policy + rep.get("policy", [])
     rep["attention"] = rep.get("attention", []) + _service_attention(notes, env_summary)
     rep["environment"] = env_summary

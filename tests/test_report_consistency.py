@@ -421,8 +421,23 @@ class TheWorkbookAsExcelShowsIt(unittest.TestCase):
                     share,
                     places=6,
                 )
-        self.assertAlmostEqual(
-            tags.cell(find(tags, "Total"), 4).value, tags["B4"].value, places=6
+        findings = book[
+            "Tag findings"
+        ]  # each resource missing tags is listed once, with its cost
+        missing = [
+            (findings.cell(r, 1).value, findings.cell(r, 8).value)
+            for r in range(5, findings.max_row + 1)
+            if str(findings.cell(r, 3).value or "").startswith("Missing mandatory tag")
+        ]
+        self.assertEqual(len(missing), len({name for name, _ in missing}))
+        groups = {
+            findings.cell(r, 4).value
+            for r in range(5, findings.max_row + 1)
+            if str(findings.cell(r, 3).value or "").startswith("Missing mandatory tag")
+        }
+        self.assertLessEqual(
+            abs(sum(c for _, c in missing) - tags["B4"].value),
+            0.005 * max(1, len(groups)),
         )
         self.assertAlmostEqual(
             cc.cell(find(cc, "Total"), 2).value, summary["B10"].value, places=6

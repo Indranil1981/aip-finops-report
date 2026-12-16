@@ -1,8 +1,11 @@
 """One subscription, three environments: each environment's report covers only its own resources.
 
-A resource's environment comes from its environment tag (mandatory in the tagging standard) or, failing that, from its
-name's suffix as in the platform's naming (cosmos-azeu-aip-shd-aif-qa, POOL-AIP-DEV, func-azeu-aip-finops-prd;
-storage accounts and container registries, whose names can't contain hyphens, end without one: azeuaipfinopsdev).
+The environments are divided by resource group (RG-AZEU-AIP-ACC-DEV, RG-AZEU-AIP-FINOPS-QA, ...), so a resource's
+environment comes first from its resource group's name, including Azure's managed groups such as
+me_aca-azeu-aip-shd-dev_rg-...; only when the resource group names no environment, from its environment tag, then from
+its own name's suffix as in the platform's naming (cosmos-azeu-aip-shd-aif-qa, func-azeu-aip-finops-prd; storage
+accounts and container registries, whose names can't contain hyphens, end without one: azeuaipfinopsdev). An environment
+tag that contradicts the resource group is called out (engine), never changed.
 Rows of other environments, and rows whose environment can't be told, are left out of the report but counted, so the
 report still reconciles: this environment + other environments + no environment = the export's total.
 """
@@ -42,9 +45,22 @@ def normalise(value: str) -> str:
     return ALIASES[v]
 
 
+_HINT = re.compile(r"[-_](dev|development|qa|prod|prd|production)(?=$|[-_/])", re.I)
+
+
+def group_environment(row) -> str | None:
+    """The environment the resource group's name gives (the last one it names: RG-AZEU-AIP-ACC-DEV -> dev,
+    me_aca-azeu-aip-shd-dev_rg-azeu-aip-shd-dev_westeurope -> dev), or None."""
+    found = _HINT.findall(row.resource_group or "")
+    return ALIASES[found[-1].lower()] if found else None
+
+
 def environment_of(row) -> str | None:
-    """The row's environment: its environment tag (normalised; another value is kept as it is), else the resource
-    name's suffix, else None."""
+    """The row's environment: its resource group's (the environments are divided by resource group), else its
+    environment tag (normalised; another value is kept as it is), else the resource name's suffix, else None."""
+    from_group = group_environment(row)
+    if from_group:
+        return from_group
     tag = (row.tags.get("environment") or "").strip().lower()
     if tag:
         return ALIASES.get(tag, tag)
@@ -55,9 +71,6 @@ def environment_of(row) -> str | None:
     if not m and (row.resource_type or "").lower() in NO_HYPHEN_TYPES:
         m = _BARE_SUFFIX.search(name or "")
     return ALIASES[m.group(1).lower()] if m else None
-
-
-_HINT = re.compile(r"[-_](dev|development|qa|prod|prd|production)(?=$|[-_/])", re.I)
 
 
 def name_environment(row) -> str | None:
@@ -107,6 +120,9 @@ def split(rows, environment: str, largest: int = 5):
         defaultdict(list),
         [],
     )
+    other_resources = defaultdict(
+        lambda: defaultdict(float)
+    )  # other environment -> (resource, group) -> cost
     services = defaultdict(Counter)  # resource with no environment -> service -> cost
     likely = defaultdict(
         lambda: {"cost": [], "environment": "", "where": ""}
@@ -118,6 +134,12 @@ def split(rows, environment: str, largest: int = 5):
             kept.append(row)
         elif env:
             others[env].append(row.cost)
+            other_resources[env][
+                (
+                    row.resource_name or row.resource_id or "(no resource)",
+                    row.resource_group or "",
+                )
+            ] += row.cost
         else:
             unknown.append(row.cost)
             name = row.resource_name or row.resource_id or "(no resource)"
@@ -134,6 +156,15 @@ def split(rows, environment: str, largest: int = 5):
         "included": round(math.fsum(r.cost for r in kept), 2),
         "otherEnvironments": {
             k: round(math.fsum(v), 2) for k, v in sorted(others.items())
+        },
+        "otherEnvironmentResources": {
+            env: [
+                {"resource": n, "resourceGroup": g, "cost": c}
+                for (n, g), c in sorted(
+                    found.items(), key=lambda kv: (-abs(kv[1]), kv[0])
+                )
+            ]
+            for env, found in sorted(other_resources.items())
         },
         "noEnvironment": round(math.fsum(unknown), 2),
         "noEnvironmentLargest": [

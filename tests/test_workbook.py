@@ -51,6 +51,7 @@ class Workbook(unittest.TestCase):
                 "Shared chargeback",
                 "Awaiting mapping",
                 "Tag compliance",
+                "Tag findings",
                 "Notes",
             ],
         )
@@ -191,10 +192,11 @@ class Workbook(unittest.TestCase):
             ).value,
         )
 
-    def test_tag_compliance_lists_untagged_resource(self):
-        c = self.wb_values["Tag compliance"]
-        names = [c.cell(r, 1).value for r in range(8, 20)]
-        self.assertIn("azeuaipshddev", names)
+    def test_tag_findings_list_the_untagged_resource(self):
+        c = self.wb_values["Tag findings"]
+        rows = {c.cell(r, 1).value: c.cell(r, 3).value for r in range(5, c.max_row + 1)}
+        self.assertIn("azeuaipshddev", rows)
+        self.assertTrue(rows["azeuaipshddev"].startswith("Missing mandatory tag"))
 
     @unittest.skipUnless(recalc.AVAILABLE, "LibreOffice not installed")
     def test_libreoffice_recalculation_has_no_errors_and_matches(self):

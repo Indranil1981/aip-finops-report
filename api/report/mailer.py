@@ -248,15 +248,21 @@ def _money(value, currency: str) -> str:
     return f"{value:,.2f} {currency}".strip()
 
 
+def environment_name(rep: dict) -> str:
+    """The report's environment in capitals (DEV, QA, PROD), or "" for a report over every environment.
+    rep["environment"] is the environment summary (a dict, set when REPORT_ENVIRONMENT is set), not a name."""
+    summary = rep.get("environment") or {}
+    return (summary.get("environment") or "").upper()
+
+
 def subject(result, settings: MailSettings) -> str:
     rep = result.report
+    env = environment_name(rep)
     return settings.subject_template.format(
         prefix=settings.subject_prefix,
         period=result.period,
         period_label=result.period_label,
-        environment=f" ({rep['environment']['environment'].upper()})"
-        if rep.get("environment")
-        else "",
+        environment=f" ({env})" if env else "",
         month_to_date=" (month to date)" if result.partial else "",
         total=f"{rep['totals']['total']:,.2f}",
         currency=rep.get("currency", ""),
@@ -448,7 +454,7 @@ def build_message(
     ]
     daily = rep.get("daily", [])
     services = top_services(rep)
-    env = (rep.get("environment") or "").upper()
+    env = environment_name(rep)
     month = f"{result.period_label}{when}" + (f" · {env}" if env else "")
     attachment_line = (
         "The full workbook, with every detail, is attached."
@@ -569,7 +575,8 @@ def build_message(
         else ""
     )
     body_html = (
-        f"<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222'>{greeting_html}"
+        f"<html><head><meta http-equiv='Content-Type' content='text/html; charset=utf-8'></head>"
+        f"<body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222'>{greeting_html}"
         f"<p>{html.escape(opening)}</p>{intro_html}{header}{tiles}{columns}{sign_off_html}{footer_html}</body></html>"
     )
 

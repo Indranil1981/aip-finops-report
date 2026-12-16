@@ -234,18 +234,22 @@ class EnvironmentCallOuts(unittest.TestCase):
     }
 
     def test_environments_the_standard_does_not_list(self):
+        """QA and PROD have their own reports, which call out their own environment: the DEV report says nothing about
+        them. A value that is none of DEV, QA and PROD belongs to no report, so it is called out."""
         lines = _environment_findings("dev", self.SUMMARY, RULES)
-        self.assertIn(
-            "Environment 'qa' (297.77 left out of this report) isn't one of the standard's environments "
-            "(tagging standard v1.0, section 4.4: sandbox, dev, test, preprod, prod).",
-            lines,
-        )
-        self.assertFalse([x for x in lines if "'prod'" in x])
+        self.assertFalse([x for x in lines if "'qa'" in x or "'prod'" in x])
         self.assertTrue(
             any(
                 x.startswith("This report's environment 'qa'")
                 for x in _environment_findings("qa", self.SUMMARY, RULES)
             )
+        )
+        odd = dict(
+            self.SUMMARY,
+            otherEnvironments={**self.SUMMARY["otherEnvironments"], "staging": 4.5},
+        )
+        self.assertTrue(
+            any("'staging'" in x for x in _environment_findings("dev", odd, RULES))
         )
 
     def test_a_child_resource_that_looks_like_this_environment(self):
@@ -402,15 +406,23 @@ class EndToEndThroughTheService(unittest.TestCase):
         self.assertFalse(
             [x for x in rep["tagFindings"] if x.startswith("This report's environment")]
         )
-        one(
-            rep["tagFindings"],
-            "Environment 'qa' (12.30 left out of this report) isn't one of the standard's environments",
+        self.assertFalse(
+            [x for x in rep["tagFindings"] if "'qa'" in x]
+        )  # QA's own report covers QA
+        # the environments are divided by resource group: the untagged child in rg-azeu-aip-acc-dev is DEV, and its
+        # missing tags are called out in this report
+        missing = [
+            r["resource"]
+            for f in rep["tagFindingTable"]
+            if f["finding"].startswith("Missing mandatory tag")
+            for r in f["resources"]
+        ]
+        self.assertIn(
+            "srch-azeu-aip-acc-aif-dev/foundry-embedding-private-link", missing
         )
-        one(
-            rep["tagFindings"],
-            "foundry-embedding-private-link has no environment tag, but its parent "
-            "srch-azeu-aip-acc-aif-dev ends in -dev: its 2.77 was left out of this DEV report",
-        )
+        self.assertNotIn(
+            "cosmos-azeu-aip-shd-aif-qa", missing
+        )  # in rg-azeu-aip-shd-qa: QA
         self.assertIn(
             "It appears in no environment's report, so it is charged to no one.",
             one(rep["policy"], "dtaiplatform (Azure DevOps, 92.12)"),
@@ -540,9 +552,17 @@ class NotesSheet(unittest.TestCase):
         )  # adds up to the report's total
         amounts = [ws.cell(r, 2).value for r in range(8, total_row)]
         self.assertEqual(round(sum(amounts), 2), rep["totals"]["total"])
-        tags = [book["Tag compliance"].cell(r, 1).value or "" for r in range(1, 80)]
-        self.assertTrue(any("Tag service = 'devops'" in t for t in tags))
-        self.assertTrue(any("carry costcenter 'dna'" in t for t in tags))
+        compliance = book["Tag compliance"]
+        found = {
+            tuple(compliance.cell(r, c).value for c in (1, 2, 3)) for r in range(11, 40)
+        }
+        self.assertIn(
+            ("Value not in the standard", "service", "devops"), found
+        )  # one row per finding
+        self.assertIn(
+            ("Platform resource with a use case's cost centre", "costcenter", "dna"),
+            found,
+        )
         everything = [
             str(c.value)
             for sheet in book.worksheets

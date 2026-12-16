@@ -296,6 +296,10 @@ class _Formats:
         self.text_wrap = add(
             indent=1, align="left", text_wrap=True, valign="top"
         )  # long text that wraps, not overflows
+        self.text_top = add(
+            valign="top"
+        )  # beside wrapping text: lined up with its first line
+        self.money_top = add(num_format=MONEY, valign="top")
 
 
 def _table(
@@ -309,8 +313,11 @@ def _table(
     total: bool = True,
     indent_cols: set = frozenset(),
     wrap_cols: set = frozenset(),
+    align_top: bool = False,
 ) -> int:
-    """Writes a table with a header, autofilter and an optional SUM total row. Returns the next free row."""
+    """Writes a table with a header, autofilter and an optional SUM total row. Returns the next free row.
+    align_top: every cell lines up with the first line of the text that wraps beside it."""
+    money, text = (f.money_top, f.text_top) if align_top else (f.money, f.text)
     for c, (h, w) in enumerate(zip(headers, widths)):
         ws.write(top, c, h, f.header)
         ws.set_column(c, c, w)
@@ -320,13 +327,13 @@ def _table(
                 r,
                 c,
                 v,
-                f.money
+                money
                 if c in money_cols
                 else f.text_wrap
                 if c in wrap_cols
                 else f.text_indent
                 if c in indent_cols
-                else f.text,
+                else text,
             )
     last = top + len(rows)
     if rows:
@@ -390,7 +397,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         meta.append(
             (
                 "Environment",
-                f"{envs['environment'].upper()} only (environment tag, else the name's suffix)",
+                f"{envs['environment'].upper()} only (by resource group; else the environment tag, "
+                "else the name's suffix)",
             )
         )
     for i, (k, v) in enumerate(meta, start=3):
@@ -766,42 +774,124 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
     else:
         s.write(3, 0, "Nothing awaits mapping this month.", f.text)
 
-    # ---------------------------------------------------------------- tag compliance
+    # ---------------------------------------------------------------- tag compliance: the findings by type; then the
+    # sheet Tag findings, one row per resource and finding. Called out, never fixed.
     c = rep["compliance"]
+    table = rep.get("tagFindingTable") or []
+    version = rep.get("tagStandardVersion", "")
+    detail = sorted(
+        (
+            [
+                r["resource"],
+                r["resourceGroup"],
+                x["finding"],
+                x["tag"],
+                r.get("found", x["found"]),
+                r.get("expected", x["expected"]),
+                x["section"],
+                r["cost"],
+            ]
+            for x in table
+            for r in x["resources"]
+        ),
+        key=lambda row: (-abs(row[7]), row[0], row[2]),
+    )
     s = wb.add_worksheet("Tag compliance")
     s.write(0, 0, f"Tag compliance: {period_label}", f.title)
+    s.write(
+        1,
+        0,
+        f"Findings against the tagging standard {version}, largest cost first. The report calls them out; it "
+        "never changes tags. Each resource is listed on the sheet Tag findings.",
+        f.subtitle,
+    )
     s.write(2, 0, "Cost attributed to a workload", f.label)
     s.write_number(2, 1, c["attributedPercent"] / 100.0, f.pct)
     s.write(3, 0, "Cost from resources missing mandatory tags", f.label)
     s.write_number(3, 1, c["costWithMissingTags"], f.money)
     s.write(4, 0, "Mandatory tags checked", f.label)
     s.write(4, 1, ", ".join(c["mandatoryTags"]), f.text)
-    rows = [
-        [
-            x["name"] or x["resource"],
-            x["resourceGroup"],
-            ", ".join(x["missingTags"]),
-            x["cost"],
+    s.write(5, 0, "Findings", f.label)
+    s.write_number(5, 1, len(table), f.text)
+    s.write(6, 0, "Resources with a finding", f.label)
+    s.write_number(6, 1, len({row[0] for row in detail}), f.text)
+    s.write(8, 0, "Findings by type", f.label)
+    if table:
+        rows = [
+            [
+                x["finding"],
+                x["tag"],
+                x["found"],
+                x["expected"],
+                x["fix"],
+                x["section"],
+                len(x["resources"]),
+                x["cost"],
+            ]
+            for x in table
         ]
-        for x in c["resources"]
-    ]
-    nxt = _table(
-        s,
-        f,
-        6,
-        ["Resource", "Resource group", "Missing tags", "Cost"],
-        rows,
-        {3},
-        [40, 28, 60, 16],
-    )
-    version = rep.get("tagStandardVersion", "")
+        _table(
+            s,
+            f,
+            9,
+            [
+                "Finding",
+                "Tag",
+                "Found",
+                "The standard expects",
+                "What to do",
+                "Section",
+                "Resources",
+                "Cost affected",
+            ],
+            rows,
+            {7},
+            [44, 18, 18, 32, 44, 9, 11, 14],
+            total=False,
+            wrap_cols={0, 1, 2, 3, 4},
+            align_top=True,
+        )
+    else:
+        s.write(9, 0, "None: the tags follow the standard.", f.text)
+    s.set_landscape()
+    s.fit_to_pages(1, 0)
+
+    s = wb.add_worksheet("Tag findings")
+    s.write(0, 0, f"Tag findings by resource: {period_label}", f.title)
     s.write(
-        nxt, 0, f"Findings against the tagging standard {version}".rstrip(), f.label
+        1,
+        0,
+        "One row per resource and finding, largest cost first. Use the filters to show one finding, tag or "
+        "resource group.",
+        f.subtitle,
     )
-    for i, line in enumerate(
-        rep.get("tagFindings") or ["None: the tags follow the standard."], start=nxt + 1
-    ):
-        s.write(i, 0, line, f.warn if rep.get("tagFindings") else f.text)
+    if detail:
+        _table(
+            s,
+            f,
+            3,
+            [
+                "Resource",
+                "Resource group",
+                "Finding",
+                "Tag",
+                "Found",
+                "The standard expects",
+                "Section",
+                "Cost affected",
+            ],
+            detail,
+            {7},
+            [34, 26, 40, 18, 22, 34, 9, 14],
+            total=False,
+            wrap_cols={0, 1, 2, 3, 4, 5},
+            align_top=True,
+        )
+        s.freeze_panes(4, 1)
+    else:
+        s.write(3, 0, "No resource has a finding against the tagging standard.", f.text)
+    s.set_landscape()
+    s.fit_to_pages(1, 0)
 
     # ---------------------------------------------------------------- notes: where the cost went (a table and a chart),
     # then only the lines that need reading. Definitions and what the report doesn't check are in the README.

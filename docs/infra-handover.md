@@ -158,7 +158,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | `EXPORTS_CONTAINER` | `exports` | The export's container |
 | `EXPORTS_PREFIX` | `aip/focus-daily` | The export's folder |
 | `AIP_SUBSCRIPTION_IDS` | DT AI Platform subscription ID | Limits the report to this subscription |
-| `REPORT_ENVIRONMENT` | `dev` (QA: `qa`, PROD: `prod`) | Limits the report to this environment's resources (environment tag, else the name's suffix) |
+| `REPORT_ENVIRONMENT` | `dev` (QA: `qa`, PROD: `prod`) | Limits the report to this environment's resources (by resource group; else the environment tag, else the name's suffix) |
 | `USAGE_COSMOS_ACCOUNT_IDS` | Optional: leave unset | The shared Cosmos DB accounts are found from their tags (platform-shared, shared-consumption); a value here overrides that |
 | `USAGE_SEARCH_SERVICES` | Optional: leave unset | The shared AI Search services, found the same way |
 | `USAGE_LAW_WORKSPACE_ID` | Workspace ID (a GUID) of `LAW-AZEU-AIP-SHD-DEV` | Where the logs are |

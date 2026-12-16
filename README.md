@@ -146,9 +146,13 @@ Every failure returns JSON with `error` (what happened), `kind` (a short code, a
 ## One subscription, three environments
 
 DEV, QA and PROD share one subscription, so each environment's Function App reports only its own resources:
-`REPORT_ENVIRONMENT` = `dev`, `qa` or `prod` (empty: no filter). A resource's environment is its `environment` tag or,
-failing that, its name's suffix (`-dev`, `-qa`, `-prod`, `-prd`; storage accounts and container registries end without
-a hyphen, as in `azeuaipfinopsdev`). The rest is left out but counted on the Summary sheet (other environments, and no
+`REPORT_ENVIRONMENT` = `dev`, `qa` or `prod` (empty: no filter). The environments are divided by resource group, so a
+resource's environment is its **resource group's** (`RG-AZEU-AIP-ACC-DEV`, and Azure's managed groups such as
+`me_aca-azeu-aip-shd-dev_…`); only when the group names none, its `environment` tag, then its name's suffix (`-dev`,
+`-qa`, `-prod`, `-prd`; storage accounts and container registries end without a hyphen, as in `azeuaipfinopsdev`). An
+`environment` tag that contradicts the resource group is called out on Tag compliance, and the resource counts as the
+group's environment. Each environment's report calls out only its own resources: QA and PROD are not mentioned in the
+DEV report. The rest is left out but counted on the Summary sheet (other environments, and no
 environment, whose largest resources are listed in the notes), so the report still reconciles to the export. The file
 name and the email subject carry the environment (`aip-chargeback-dev-2026-12.xlsx`, "AI Platform chargeback (DEV)").
 Each environment's `USAGE_*` settings point at that environment's shared resources.
@@ -220,7 +224,9 @@ so in one line.
 
 Summary (statement, key figures, chart), By service, By agent, By environment, By cost centre, Shared platform,
 Shared chargeback (charged by usage and kept by the platform, each resource with its basis or reason), **Awaiting
-mapping** (its own sheet), Tag compliance (missing tags, and the findings against the tagging standard) and **Notes**:
+mapping** (its own sheet), **Tag compliance** (the findings against the tagging standard, one row per kind of finding:
+the tag, the value found, what the standard expects, what to do, the section, how many resources and the cost),
+**Tag findings** (one row per resource and finding, with filters) and **Notes**:
 the data source, **"Where the cost went"** as a table and a chart, then only **Warnings** (data and collection) and
 **Policy** (what the platform keeps, what awaits mapping, what's charged to no one).
 
@@ -238,7 +244,8 @@ coloured cells, with no images; a plain-text version carries the same content.
 
 ### Call-outs: tags and policy
 
-The report calls out, and never fixes, anything wrong in the tags. **Tag findings** (on Tag compliance) are checked
+The report calls out, and never fixes, anything wrong in the tags. The findings (Tag compliance by kind, Tag findings
+by resource; missing mandatory tags are one of them) are checked
 against the tagging standard, whose allowed values `tagStandard` in `api/rules.json` carries, with the standard's
 section numbers: values outside the lists (including environments such as `qa`), upper-case values, unregistered use
 cases and agents, platform resources without the platform cost centre (5.1), tags that contradict each other, a missing,

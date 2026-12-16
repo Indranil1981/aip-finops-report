@@ -15,6 +15,7 @@ The statement always reconciles: use cases + platform baseline + kept by the pla
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
@@ -27,7 +28,7 @@ from .config import (
     SHARED_TARGET,
     Rules,
 )
-from .environments import ALIASES, name_environment
+from .environments import ALIASES, NAMES, group_environment, name_environment
 from .focus import CostRow
 
 ROUND = 2
@@ -102,10 +103,19 @@ def _check_tags(row, tags: dict, std: dict, findings, today: date) -> None:
         f = findings[(kind, tag, value)]
         f["cost"] += row.cost
         f["resources"].add(name)
+        f["byResource"][name] += row.cost
+        f["groups"].setdefault(name, row.resource_group or "")
 
     allowed = std.get("allowedValues", {})
+    env_tag = (tags.get("environment") or "").strip().lower()
+    from_group = group_environment(row)
+    against_group = bool(
+        env_tag and from_group and ALIASES.get(env_tag, env_tag) != from_group
+    )
     for tag, values in allowed.items():
         v = (tags.get(tag) or "").strip()
+        if tag == "environment" and against_group:
+            continue  # called out once, below, as contradicting the resource group
         if v and v.lower() not in values:
             add("value", tag, v)
         elif v and v != v.lower():
@@ -131,9 +141,12 @@ def _check_tags(row, tags: dict, std: dict, findings, today: date) -> None:
     model = (tags.get("chargebackmodel") or "").strip()
     if model and w and w != PLATFORM_SHARED:
         add("model-on-use-case", "chargebackmodel", f"{model}|{w}")
-    env_tag = (tags.get("environment") or "").strip().lower()
     from_name = name_environment(row)
-    if env_tag and from_name and ALIASES.get(env_tag, env_tag) != from_name:
+    if against_group:
+        add(
+            "env-group", "environment", f"{env_tag}|{from_group}"
+        )  # the resource group decides the environment
+    elif env_tag and from_name and ALIASES.get(env_tag, env_tag) != from_name:
         add("env-name", "environment", f"{env_tag}|{from_name}")
     expiry = (tags.get("expirydate") or "").strip()
     needs = std.get("expiryRequiredFor", {})
@@ -208,6 +221,13 @@ def _tag_messages(findings: dict, std: dict) -> list:
                 f"Tag chargebackmodel = '{model}' is set on use case '{w}'; it applies only to platform-shared "
                 f"resources ({where}). {on}."
             )
+        elif kind == "env-group":
+            env_tag, from_group = value.split("|")
+            out.append(
+                f"Tag environment = '{env_tag}' contradicts the resource group, which is {from_group.upper()}: the "
+                f"report counts these resources as {from_group.upper()} (tagging standard {version}, section "
+                f"{sections.get('environment', '4.4')}). {on}."
+            )
         elif kind == "env-name":
             env_tag, from_name = value.split("|")
             out.append(
@@ -234,6 +254,167 @@ def _tag_messages(findings: dict, std: dict) -> list:
             out.append(
                 f"Tag managedby = '{value}' isn't <tool>:<repository> or manual ({where}). {on}."
             )
+    return out
+
+
+def finding(
+    name: str,
+    tag: str,
+    found: str,
+    expected: str,
+    fix: str,
+    section: str,
+    resources: list,
+    cost: float | None = None,
+) -> dict:
+    """One finding against the tagging standard, in parts, for the workbook's tables. resources: dicts with resource,
+    resourceGroup and cost (exact), and optionally their own found and expected. The resources' costs are rounded so
+    they add up exactly to the finding's cost, which is their total unless given (a finding about no one resource)."""
+    exact = [r["cost"] for r in resources]
+    total = _r(math.fsum(exact)) if cost is None else _r(cost)
+    rounded = _apportion(exact, total) if resources else []
+    listed = sorted(
+        ({**r, "cost": c} for r, c in zip(resources, rounded)),
+        key=lambda r: (-abs(r["cost"]), r["resource"]),
+    )
+    return {
+        "finding": name,
+        "tag": tag,
+        "found": found,
+        "expected": expected,
+        "fix": fix,
+        "section": section,
+        "cost": total,
+        "resources": listed,
+    }
+
+
+def platform_environment_fix(value: str) -> str:
+    """What to do when one of the platform's environments (dev, qa, prod) isn't in the standard's list: the standard
+    and the platform disagree, so the decision is the standard's owners', not the resource's."""
+    return (
+        f"The platform uses {value.upper()}: add {value} to the standard's environments (Infra and the standard's "
+        "owner), or tag these resources with one of its values"
+    )
+
+
+def _tag_table(findings: dict, std: dict) -> list:
+    """The checks of _check_tags as table rows (finding, tag, found, expected, fix, section, resources)."""
+    sections, allowed = std.get("sections", {}), std.get("allowedValues", {})
+    use_cases = list(std.get("registeredUseCases", [])) + [PLATFORM_SHARED]
+    out = []
+    for (kind, tag, value), f in findings.items():
+        section = sections.get(tag, "4")
+        resources = [
+            {"resource": n, "resourceGroup": f["groups"].get(n, ""), "cost": c}
+            for n, c in f["byResource"].items()
+        ]
+        if kind == "value":
+            values = use_cases if tag == "workloadid" else allowed.get(tag, [])
+            fix = (
+                "Use a registered use case, or register it in the standard"
+                if tag == "workloadid"
+                else platform_environment_fix(value)
+                if tag == "environment" and ALIASES.get(value) in NAMES
+                else "Use one of the standard's values"
+            )
+            row = ("Value not in the standard", value, ", ".join(values), fix)
+        elif kind == "case":
+            row = (
+                "Value not in lower case",
+                value,
+                value.lower(),
+                f"Change it to {value.lower()}",
+            )
+        elif kind == "agent":
+            agent, w = value.split("|")
+            known = ", ".join(std.get("agents", {}).get(w, [])) or "none registered"
+            row = (
+                "Agent not registered for its use case",
+                f"{agent} (use case {w})",
+                f"An agent of {w}: {known}",
+                "Correct agentid, or register the agent in the standard",
+            )
+        elif kind == "platform-cc":
+            pcc = std.get("platformCostCenter", "")
+            row = (
+                "Platform resource with a use case's cost centre",
+                value,
+                pcc,
+                f"Set costcenter = {pcc}",
+            )
+        elif kind == "shared-flag":
+            flag, w = value.split("|")
+            right = "true" if w == PLATFORM_SHARED else "false"
+            row = (
+                "sharedresource contradicts workloadid",
+                f"{flag} (workloadid {w})",
+                "true for platform-shared, false for a use case",
+                f"Set sharedresource = {right}",
+            )
+        elif kind == "model-on-use-case":
+            model, w = value.split("|")
+            row = (
+                "chargebackmodel on a use case's resource",
+                f"{model} (workloadid {w})",
+                "Only on platform-shared resources",
+                "Remove chargebackmodel",
+            )
+        elif kind == "env-group":
+            env_tag, from_group = value.split("|")
+            section = sections.get("environment", "4.4")
+            row = (
+                "environment tag contradicts the resource group",
+                env_tag,
+                f"{from_group} (its resource group is {from_group.upper()}; counted as {from_group.upper()})",
+                f"Set environment = {from_group}, or move the resource to its environment's resource group",
+            )
+        elif kind == "env-name":
+            env_tag, from_name = value.split("|")
+            section = sections.get("environment", "4.4")
+            row = (
+                "environment contradicts the resource name",
+                env_tag,
+                f"{from_name} (the name ends in -{from_name})",
+                "Correct the environment tag or the name",
+            )
+        elif kind == "expiry-missing":
+            row = (
+                "No expirydate where it's required",
+                "None",
+                f"A date, for '{value}' resources",
+                "Add expirydate (YYYY-MM-DD)",
+            )
+        elif kind == "expiry-format":
+            row = (
+                "expirydate not in YYYY-MM-DD form",
+                value,
+                "YYYY-MM-DD",
+                "Write the date as YYYY-MM-DD",
+            )
+        elif kind == "expired":
+            row = (
+                "Expiry date passed, still costing",
+                value,
+                "A future date, or the resource removed",
+                "Remove the resource, or extend expirydate",
+            )
+        elif kind == "owner":
+            row = (
+                "owner isn't a lower-case email address",
+                value,
+                "A lower-case email address",
+                "Use the owner's email address, in lower case",
+            )
+        else:  # managedby
+            row = (
+                "managedby not in the standard's form",
+                value,
+                "<tool>:<repository>, or manual",
+                "Use <tool>:<repository>, or manual",
+            )
+        name, found, expected, fix = row
+        out.append(finding(name, tag, found, expected, fix, section, resources))
     return out
 
 
@@ -330,6 +511,12 @@ def build_report(
     currencies = Counter()
     warnings = []
     unknown_model_cost = 0.0
+    unknown_models = defaultdict(
+        float
+    )  # (resource, group, chargebackmodel found) -> platform-shared cost
+    cc_resource_cost = defaultdict(
+        lambda: defaultdict(float)
+    )  # use case -> (resource, group, costcenter) -> cost
     from_project = defaultdict(
         float
     )  # workloadid -> shared Foundry cost charged via the project tag
@@ -346,6 +533,7 @@ def build_report(
     tag_states = defaultdict(
         lambda: {
             "name": "",
+            "group": "",
             "tagged": 0.0,
             "untagged": 0.0,
             "taggedDays": set(),
@@ -353,7 +541,12 @@ def build_report(
         }
     )  # resource -> cost with and without a workloadid
     tag_findings = defaultdict(
-        lambda: {"cost": 0.0, "resources": set()}
+        lambda: {
+            "cost": 0.0,
+            "resources": set(),
+            "byResource": defaultdict(float),
+            "groups": {},
+        }
     )  # checks against the tagging standard
     pool_types = {}  # shared resource -> its resource type
     foundry_pool = defaultdict(
@@ -396,6 +589,7 @@ def build_report(
         if resource_key.strip("/"):
             state = tag_states[resource_key]
             state["name"] = state["name"] or row.resource_name or row.resource_id
+            state["group"] = state["group"] or row.resource_group or ""
             part = "tagged" if workload else "untagged"
             state[part] += c
             if getattr(row, "day", ""):
@@ -489,6 +683,13 @@ def build_report(
             else:
                 if model != PLATFORM_BASELINE:
                     unknown_model_cost += c
+                    unknown_models[
+                        (
+                            row.resource_name or row.resource_id or "(no resource)",
+                            row.resource_group or "",
+                            model or "None",
+                        )
+                    ] += c
                 baseline += c
                 model = model or "(none)"
             shared_by_service[(service, model)] += c
@@ -500,10 +701,34 @@ def build_report(
         direct[workload] += c
         cost_centres[workload][costcenter] += c
         cc_resources[workload][costcenter].add(row.resource_name or row.resource_id)
+        cc_resource_cost[workload][
+            (
+                row.resource_name or row.resource_id or "(no resource)",
+                row.resource_group or "",
+                costcenter,
+            )
+        ] += c
         by_service[(workload, service)] += c
         by_agent[(workload, tags.get("agentid", "").lower() or NO_AGENT)] += c
 
-    extra_tag_findings = []
+    extra_tag_findings, extra_table = [], []
+    std, sections = rules.tag_standard, rules.tag_standard.get("sections", {})
+    if unknown_models:
+        extra_table.append(
+            finding(
+                "No valid chargebackmodel on a platform-shared resource",
+                "chargebackmodel",
+                "None, or not allowed",
+                ", ".join(std.get("allowedValues", {}).get("chargebackmodel", []))
+                or "shared-consumption, platform-baseline",
+                "Set chargebackmodel (it's treated as platform-baseline until then)",
+                sections.get("chargebackmodel", "4.12"),
+                [
+                    {"resource": n, "resourceGroup": g, "cost": c, "found": m}
+                    for (n, g, m), c in unknown_models.items()
+                ],
+            )
+        )
     if unknown_model_cost:
         extra_tag_findings.append(
             f"{_r(unknown_model_cost)} of platform-shared cost has no valid chargebackmodel; treated as platform-baseline "
@@ -676,6 +901,20 @@ def build_report(
                 f"Use case '{workload}' carries more than one costcenter value: {listed}. Tags should carry "
                 "a single value per use case (tagging standard)."
             )
+            extra_table.append(
+                finding(
+                    "Use case with more than one cost centre",
+                    "costcenter",
+                    ", ".join(sorted(cc_counter)),
+                    "One value per use case",
+                    f"Use one cost centre for {workload}",
+                    sections.get("costcenter", "5.1"),
+                    [
+                        {"resource": n, "resourceGroup": g, "cost": c, "found": v}
+                        for (n, g, v), c in cc_resource_cost[workload].items()
+                    ],
+                )
+            )
         share = shares.get(workload, 0.0)
         project = from_project.get(workload, 0.0)
         statement.append(
@@ -796,6 +1035,37 @@ def build_report(
         extra_tag_findings.append(
             f"{len(partly) - 10} more resource(s) are partly tagged in the same way."
         )
+    if partly:
+
+        def untagged_when(st):
+            days = sorted(st["untaggedDays"])
+            if not days:
+                return "None on some days"
+            return (
+                f"None on {days[0]}"
+                if len(days) == 1
+                else f"None from {days[0]} to {days[-1]}"
+            )
+
+        extra_table.append(
+            finding(
+                "Tagged part-way through the month",
+                "workloadid",
+                "None on some days",
+                "A workloadid from the first day",
+                "Nothing, if it's tagged now: the next month is complete",
+                sections.get("workloadid", "4.2"),
+                [
+                    {
+                        "resource": st["name"],
+                        "resourceGroup": st["group"],
+                        "cost": u,
+                        "found": untagged_when(st),
+                    }
+                    for u, st in partly
+                ],
+            )
+        )
     for w in use_cases:
         if w not in direct and abs(shares[w]) >= 0.005:
             registered = rules.tag_standard.get("registeredUseCases")
@@ -809,6 +1079,18 @@ def build_report(
                 f"Use case '{w}' is charged {share_d[w]:.2f} only through measured usage that rules.json maps "
                 f"to it, but no resource in this report carries workloadid '{w}'. Check that '{w}' is a "
                 "registered use case (tagging standard) before charging it." + status
+            )
+            extra_table.append(
+                finding(
+                    "Charged only through usage mapping",
+                    "workloadid",
+                    f"No resource with workloadid {w}",
+                    "A registered use case, with tagged resources",
+                    f"Check that {w} is registered and its resources tagged",
+                    sections.get("workloadid", "4.2"),
+                    [],
+                    cost=share_d[w],
+                )
             )
 
     policy = []
@@ -893,6 +1175,47 @@ def build_report(
                 "cost": missing_shown[-1],
                 "missingTags": [],
             }
+        )
+    by_missing = defaultdict(
+        list
+    )  # the same missing tags -> the resources that miss them
+    for k, v in missing_by_resource.items():
+        by_missing[tuple(t for t in rules.mandatory_tags if t in v["missing"])].append(
+            {
+                "resource": v["name"] or k,
+                "resourceGroup": v["group"] or "",
+                "cost": v["cost"],
+            }
+        )
+    for tags_missing, lacking in by_missing.items():
+        every = len(tags_missing) == len(rules.mandatory_tags) and len(tags_missing) > 1
+        label = (
+            f"All {len(tags_missing)} mandatory tags"
+            if every
+            else ", ".join(tags_missing)
+        )
+        found_sections = sorted(
+            {sections.get(t, "4") for t in tags_missing},
+            key=lambda s: [int(x) for x in s.split(".")],
+        )
+        if (
+            len(found_sections) > 3
+        ):  # many tags: the standard's sections, not each subsection
+            found_sections = sorted({s.split(".")[0] for s in found_sections}, key=int)
+        extra_table.append(
+            finding(
+                "Missing mandatory tags"
+                if len(tags_missing) > 1
+                else "Missing mandatory tag",
+                label,
+                "None",
+                "A value on every resource",
+                "Tag the resource with every mandatory tag"
+                if every
+                else f"Add {label}",
+                ", ".join(found_sections),
+                lacking,
+            )
         )
 
     agents_of = defaultdict(set)
@@ -987,6 +1310,10 @@ def build_report(
         "warnings": warnings,
         "tagFindings": _tag_messages(tag_findings, rules.tag_standard)
         + extra_tag_findings,
+        "tagFindingTable": sorted(
+            _tag_table(tag_findings, rules.tag_standard) + extra_table,
+            key=lambda f: (-abs(f["cost"]), f["finding"], f["tag"], f["found"]),
+        ),
         "policy": policy,
         "attention": attention,
         "daily": [

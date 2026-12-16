@@ -24,7 +24,7 @@ During the POC, `REPORT_PERIOD` is `month-to-date`: the previous month has no ta
 | 2 | Model cost per use case | Cost analysis on the shared Foundry, grouped by the project tag, matches ACC's and `tst`'s model cost in the report |
 | 3 | Per agent | The By agent sheet shows TRC and CAE |
 | 4 | Split between use cases | The Shared chargeback sheet shows Method = measured for Cosmos DB and AI Search, with cost divided between ACC and `tst` |
-| 5 | Tag compliance | The deliberately untagged storage account appears on the Tag compliance sheet |
+| 5 | Tag compliance | The deliberately untagged storage account appears on the Tag findings sheet, as missing mandatory tags, and the Tag compliance sheet counts it |
 | 6 | Recipients | Changing `REPORT_RECIPIENTS` changes who receives the report; an address outside `REPORT_ALLOWED_DOMAIN` is dropped |
 | 7 | Failure alert | A forced failure (for example a wrong `SMTP_HOST`, then the timer or `POST /api/send`) emails the report owner |
 | 8 | On demand | `POST /api/send` sends the report at once; `/api/report?format=xlsx` downloads it |
