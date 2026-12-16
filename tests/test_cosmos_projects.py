@@ -20,7 +20,7 @@ from report import workbook
 RULES = Path(__file__).resolve().parents[1] / "api" / "rules.json"
 ACCOUNT = (
     factories.cosmos_account()
-)  # generated from the naming rules (tagging standard, 4.13)
+)  # generated from the naming rules (naming convention, README)
 SHD = ACCOUNT["shared"]  # the internal ID of PROJ-AZEU-AIP-SHD-DEV
 ORPHAN = ACCOUNT["orphaned"]  # a project ID that matches no current project
 ACC_PROJECT = factories.project_id(
@@ -121,40 +121,60 @@ def expected_parts(cost=100.0):
     return round(measured, 2), round(design, 2), round(cost - measured - design, 2)
 
 
-def method_text(parts=None, cost=100.0):
-    """The Method text from the exact volumes (not the rounded amounts): each part to 0.1%, adding up to 100.0%, the
-    leftover tenths going to the parts rounding moved furthest (largest remainder). Computed here independently."""
-    total = units_of(*USE_CASE_OWNERS, "shared", "orphaned")
-    exact = [
-        100.0 * units_of(*USE_CASE_OWNERS) / total,
-        100.0 * units_of("shared") / total,
-    ]
-    exact.append(100.0 - sum(exact))
+def method_text():
+    """The Method text from the exact volumes: charged by usage (use cases' containers) and kept by the platform (the
+    shared project's), each to 0.1% of what the row shows, adding up to 100.0% (largest remainder). Orphaned
+    containers await mapping and aren't in the row. Computed here independently."""
+    charged, kept = units_of(*USE_CASE_OWNERS), units_of("shared")
+    exact = [100.0 * charged / (charged + kept), 100.0 * kept / (charged + kept)]
     tenths = [round(p * 10) for p in exact]
-    remainder = [round(exact[i] * 10 - tenths[i], 9) for i in range(3)]
+    remainder = [round(exact[i] * 10 - tenths[i], 9) for i in range(2)]
     order = sorted(
-        range(3), key=lambda i: -remainder[i] if 1000 > sum(tenths) else remainder[i]
+        range(2), key=lambda i: -remainder[i] if 1000 > sum(tenths) else remainder[i]
     )
     for i in range(abs(1000 - sum(tenths))):
         tenths[order[i]] += 1 if 1000 > sum(tenths) else -1
-    labels = ("measured", "shared by design", "rule")
+    labels = ("charged by usage", "kept by the platform")
     return ", ".join(f"{label} {t / 10:g}%" for label, t in zip(labels, tenths) if t)
 
 
-def orphan_note(cost=100.0):
-    total, orphaned = (
-        units_of(*USE_CASE_OWNERS, "shared", "orphaned"),
-        units_of("orphaned"),
-    )
-    count = sum(1 for c in CONTAINERS if c["owner"] == "orphaned")
+def orphan_reason():
     return (
-        f"orphaned agent storage: {count} container(s) named after Foundry project ID(s) {ORPHAN}, which match no "
-        f"project in the declared Foundry account(s); their {round(100 * orphaned / total, 1)}% "
-        f"({cost * orphaned / total:,.2f}) was split by the agreed rule"
+        f"agent storage named after Foundry project ID(s) {ORPHAN}, which match no project in the declared Foundry "
+        "account(s)"
     )
 
 
-class SharedProjectByDesign(unittest.TestCase):
+def parts(rep, name="cosmos-azeu-aip-shd-aif-dev"):
+    """A shared resource's three parts as the report shows them: charged by usage (its row's allocations), kept by the
+    platform (its row's column) and awaiting mapping (the Awaiting mapping sheet)."""
+    c = next(
+        (r for r in rep["sharedChargeback"]["resources"] if r["resource"] == name), None
+    )
+    charged = round(sum(a["amount"] for a in c["allocations"]), 2) if c else 0.0
+    waiting = round(
+        sum(
+            w["amount"]
+            for w in rep["awaitingMapping"]["resources"]
+            if w["resource"] == name
+        ),
+        2,
+    )
+    return charged, (c["keptByPlatform"] if c else 0.0), waiting
+
+
+def awaiting(rep, name="cosmos-azeu-aip-shd-aif-dev"):
+    return next(w for w in rep["awaitingMapping"]["resources"] if w["resource"] == name)
+
+
+class Parts(unittest.TestCase):
+    def assertParts(self, got, expected):
+        """Each part within a cent: each column is rounded to the Summary's figure, so a part can move by one cent."""
+        for g, e in zip(got, expected):
+            self.assertAlmostEqual(g, e, delta=0.011)
+
+
+class SharedProjectByDesign(Parts):
     def setUp(self):
         self.rules = Rules.load(RULES)
         self.rep = build_report(rows(), self.rules, "2026-12", usage(REAL_UNITS))
@@ -165,28 +185,19 @@ class SharedProjectByDesign(unittest.TestCase):
         )
 
     def test_the_three_parts(self):
-        c = self.cosmos
-        self.assertEqual(
-            (c["measuredAmount"], c["sharedByDesignAmount"], c["ruleAmount"]),
-            expected_parts(),
-        )
-        self.assertEqual(workbook.method_text(c), method_text(expected_parts()))
+        self.assertParts(
+            parts(self.rep), expected_parts()
+        )  # charged, kept by the platform, awaiting mapping
+        self.assertEqual(workbook.method_text(self.cosmos), method_text())
 
-    def test_measured_shares_and_the_rule_for_the_rest(self):
+    def test_use_cases_pay_their_measured_share_only(self):
         s = {x["workloadid"]: x for x in self.rep["statement"]}
         total = units_of(*USE_CASE_OWNERS, "shared", "orphaned")
-        by_rule = (
-            100 * units_of("shared", "orphaned") / total + 0.61
-        )  # split 60 : 20 (direct costs)
         self.assertAlmostEqual(
-            s["acc"]["sharedShare"],
-            100 * units_of("acc") / total + by_rule * 0.75,
-            places=2,
+            s["acc"]["sharedShare"], 100 * units_of("acc") / total, delta=0.011
         )
         self.assertAlmostEqual(
-            s["tst"]["sharedShare"],
-            100 * units_of("tst") / total + by_rule * 0.25,
-            places=2,
+            s["tst"]["sharedShare"], 100 * units_of("tst") / total, delta=0.011
         )
         agents = {
             (a["workloadid"], a["agentid"]): a["amount"]
@@ -201,12 +212,24 @@ class SharedProjectByDesign(unittest.TestCase):
             )
         self.assertTrue(self.rep["reconciles"])
 
-    def test_only_the_orphan_is_reported_and_the_shared_project_is_silent(self):
-        notes = " ".join(self.rep["warnings"])
-        self.assertIn(orphan_note(), notes)
-        self.assertNotIn("matches no use case", notes)  # nothing else is unmatched
-        self.assertNotIn(SHD, notes)  # shared by design: no warning
-        self.assertNotIn("proj-azeu-aip-shd-dev", notes)  # model cost too
+    def test_only_the_orphan_awaits_mapping_and_the_shared_project_is_kept(self):
+        [waiting] = self.rep["awaitingMapping"]["resources"]
+        self.assertEqual(waiting["reason"], orphan_reason())
+        self.assertTrue(
+            all(i["item"].startswith(ORPHAN) for i in waiting["items"])
+        )  # nothing else awaits mapping
+        self.assertFalse(
+            any(SHD in i["item"] for i in waiting["items"])
+        )  # shared by design: kept
+        foundry = next(
+            r
+            for r in self.rep["sharedChargeback"]["resources"]
+            if r["resource"] == "AIF-AZEU-AIP-SHD-DEV"
+        )
+        self.assertIn(
+            "the shared Foundry project is used by all agents by design",
+            foundry["keptReason"],
+        )
 
     def test_the_summary_measured_figure_is_exact(self):
         measured = (
@@ -221,7 +244,7 @@ class SharedProjectByDesign(unittest.TestCase):
         )
 
 
-class OtherTargets(unittest.TestCase):
+class OtherTargets(Parts):
     def setUp(self):
         self.rules = Rules.load(RULES)
 
@@ -233,9 +256,9 @@ class OtherTargets(unittest.TestCase):
             usage({f"{ACC_PROJECT}-run-state-v1": 30, "tst-telemetry": 10}),
         )
         s = {x["workloadid"]: x for x in rep["statement"]}
-        self.assertAlmostEqual(
-            s["acc"]["sharedShare"], 75 + 0.61 * 0.75, places=2
-        )  # 30/40 of 100, by project name
+        self.assertEqual(
+            (s["acc"]["sharedShare"], s["tst"]["sharedShare"]), (75.0, 25.0)
+        )  # 30/40 and 10/40 of 100
         self.assertEqual(
             rep["sharedChargeback"]["measuredPercent"], round(100 * 100 / 100.61, 2)
         )
@@ -263,33 +286,29 @@ class OtherTargets(unittest.TestCase):
             for c in r
             if c.value is not None
         }
-        self.assertIn("Kept by the platform (measured platform usage)", cells)
+        self.assertIn(
+            "Kept by the platform (shared, usage per consumer not recorded)", cells
+        )
         headers = [c.value for c in ws["Shared chargeback"][4]]
         self.assertIn("Kept by the platform", headers)
 
-    def test_a_project_that_isnt_listed_is_named_in_the_note(self):
+    def test_a_project_that_isnt_listed_is_named_in_awaiting_mapping(self):
         projects = {**PROJECTS, ORPHAN.replace("-", ""): "proj-azeu-aip-old-dev"}
         rep = build_report(rows(), self.rules, "2026-12", usage(REAL_UNITS, projects))
         container = f"{ORPHAN}-thread-message-store"
         pct = round(100 * REAL_UNITS[container] / sum(REAL_UNITS.values()), 1)
         self.assertIn(
-            f"{container} (project proj-azeu-aip-old-dev) ({pct}%)",
-            " ".join(rep["warnings"]),
+            {"item": f"{container} (project proj-azeu-aip-old-dev)", "percent": pct},
+            awaiting(rep)["items"],
         )
 
-    def test_without_the_project_list_it_behaves_as_before(self):
+    def test_without_the_project_list_project_containers_await_mapping(self):
         rep = build_report(
             rows(), self.rules, "2026-12", usage(REAL_UNITS, projects={})
         )
-        c = next(
-            r
-            for r in rep["sharedChargeback"]["resources"]
-            if r["resource"] == "cosmos-azeu-aip-shd-aif-dev"
-        )
         measured = 100 * units_of(*USE_CASE_OWNERS) / sum(REAL_UNITS.values())
-        self.assertEqual(
-            (c["measuredAmount"], c["sharedByDesignAmount"], c["ruleAmount"]),
-            (round(measured, 2), 0.0, round(100 - measured, 2)),
+        self.assertParts(
+            parts(rep), (round(measured, 2), 0.0, round(100 - measured, 2))
         )
 
 
@@ -361,8 +380,8 @@ class ProjectLookup(unittest.TestCase):
         self.assertNotIn("\n", notes[0])
 
 
-class NamingConvention(unittest.TestCase):
-    """Keys as Azure Monitor now returns them: "<database>/<container>" (tagging standard, section 4.13)."""
+class NamingConvention(Parts):
+    """Keys as Azure Monitor now returns them: "<database>/<container>" (naming convention, README)."""
 
     def setUp(self):
         self.rules = Rules.load(RULES)
@@ -373,56 +392,51 @@ class NamingConvention(unittest.TestCase):
     def cosmos(self, units):
         rep = build_report(self.rows, self.rules, "2026-12", usage(units))
         return rep, next(
-            r
-            for r in rep["sharedChargeback"]["resources"]
-            if r["resource"] == "cosmos-azeu-aip-shd-aif-dev"
+            (
+                r
+                for r in rep["sharedChargeback"]["resources"]
+                if r["resource"] == "cosmos-azeu-aip-shd-aif-dev"
+            ),
+            None,
         )
 
     def test_the_real_account_with_database_names(self):
         rep, c = self.cosmos(DB_UNITS)
-        self.assertEqual(
-            (c["measuredAmount"], c["sharedByDesignAmount"], c["ruleAmount"]),
-            expected_parts(),
-        )
+        self.assertParts(parts(rep), expected_parts())
         agents = {(a["workloadid"], a["agentid"]) for a in c["agentAllocations"]}
         self.assertEqual(
             agents, {("acc", a) for a in factories.use_cases()["acc"]}
         )  # explicit lines still win
-        self.assertIn(orphan_note(), " ".join(rep["warnings"]))
+        self.assertEqual(awaiting(rep)["reason"], orphan_reason())
 
     def test_each_pattern(self):
         units = {
             "aip-hrq/documents": 40,  # 3. dedicated database: any container name
             "aip-shared/acc-cache": 10,  # 4. shared database, use case prefix
             "aip-shared/hrq-search-history": 10,
-            "aip-shared/shared-reference-data": 30,  # 5. shared by design
+            "aip-shared/shared-reference-data": 30,  # 5. shared by design: kept by the platform
             "aip-shared/app-logs": 10,
-        }  # unknown prefix: unmatched, reported
+        }  # unknown prefix: awaits mapping
         rep, c = self.cosmos(units)
         alloc = {a["workloadid"]: a["amount"] for a in c["allocations"]}
-        direct = {"acc": 60, "tst": 20, "hrq": 20}  # rule weights: 60%, 20%, 20%
-        for w, measured in (("acc", 10), ("hrq", 50), ("tst", 0)):
-            self.assertAlmostEqual(
-                alloc.get(w, 0.0), measured + 40 * direct[w] / 100, places=2
-            )
         self.assertEqual(
-            (c["measuredAmount"], c["sharedByDesignAmount"], c["ruleAmount"]),
-            (60.0, 30.0, 10.0),
+            alloc, {"acc": 10.0, "hrq": 50.0}
+        )  # measured only; tst pays nothing
+        self.assertEqual(parts(rep), (60.0, 30.0, 10.0))
+        self.assertEqual(
+            awaiting(rep)["items"], [{"item": "aip-shared/app-logs", "percent": 10.0}]
         )
-        notes = " ".join(rep["warnings"])
-        self.assertIn("Unmatched: aip-shared/app-logs (10.0%)", notes)
-        self.assertNotIn("shared-reference-data", notes)
         self.assertTrue(rep["reconciles"])
 
     def test_unknown_use_cases_are_not_guessed(self):
-        _, c = self.cosmos(
+        rep, _ = self.cosmos(
             {"aip-xyz/data": 10, "aip-shared/xyz-cache": 10}
         )  # xyz isn't a known use case
-        self.assertEqual(c["method"], "rule")
+        self.assertEqual(parts(rep), (0.0, 0.0, 100.0))  # all of it awaits mapping
 
     def test_older_keys_without_a_database_still_work(self):
-        _, c = self.cosmos({"acc-cae": 10, "hrq-documents": 10})
-        self.assertEqual(c["measuredAmount"], 100.0)
+        rep, _ = self.cosmos({"acc-cae": 10, "hrq-documents": 10})
+        self.assertEqual(parts(rep), (100.0, 0.0, 0.0))
 
 
 class MetricQuery(unittest.TestCase):
@@ -532,13 +546,16 @@ class BilledCapacity(unittest.TestCase):
         from chargeback.usage import billed_capacity
 
         w = billed_capacity(december_metrics())
-        self.assertEqual(
-            w["aip-acc/acc-cae"], LAYOUT[("aip-acc", "acc-cae")][1] * HOURS
-        )  # manual: as set, every hour
-        self.assertEqual(
-            w["aip-tst/tst-telemetry"],
-            LAYOUT[("aip-tst", "tst-telemetry")][1] // 10 * HOURS * 1.5,
-        )
+        for mode in (
+            "manual",
+            "autoscale",
+        ):  # one generated container of each billing mode
+            key = next(k for k, (kind, _) in sorted(LAYOUT.items()) if kind == mode)
+            rus = LAYOUT[key][1]
+            expected = (
+                rus * HOURS if mode == "manual" else rus // 10 * HOURS * 1.5
+            )  # as set; 10% minimum at 1.5x
+            self.assertEqual(w["/".join(key)], expected, key)
         self.assertEqual(len(w), len(LAYOUT))
 
     def test_the_december_split_of_the_real_throughput_cost(self):
@@ -570,15 +587,16 @@ class BilledCapacity(unittest.TestCase):
             weight_of(lambda k: OWNER[k] == "orphaned"),
         )
         cost = DECEMBER_COST
+        got = parts(rep)
         self.assertAlmostEqual(
-            c["measuredAmount"], cost * use_cases / total, places=2
-        )  # ACC + TST
+            got[0], cost * use_cases / total, delta=0.011
+        )  # charged: ACC + TST
         self.assertAlmostEqual(
-            c["sharedByDesignAmount"], cost * shared / total, places=2
-        )  # the shared project
+            got[1], cost * shared / total, delta=0.011
+        )  # kept: the shared project
         self.assertAlmostEqual(
-            c["ruleAmount"], cost * orphaned / total, places=2
-        )  # orphaned
+            got[2], cost * orphaned / total, delta=0.011
+        )  # awaiting mapping: orphaned
         agents = {
             (a["workloadid"], a["agentid"]): a["amount"] for a in c["agentAllocations"]
         }
@@ -587,11 +605,7 @@ class BilledCapacity(unittest.TestCase):
             cost * hourly_weight(("aip-acc", "acc-cae")) / total,
             places=2,
         )
-        self.assertIn(
-            f"their {round(100 * orphaned / total, 1)}% ({cost * orphaned / total:,.2f}) was split by the "
-            "agreed rule",
-            " ".join(rep["warnings"]),
-        )
+        self.assertEqual(awaiting(rep)["reason"], orphan_reason())
         self.assertTrue(rep["reconciles"])
 
     def collect_with(self, capacity_result):
@@ -669,7 +683,9 @@ class CostCentreCallOut(unittest.TestCase):
             row(10, "ca-azeu-aip-acc-trc-agt-dev", workloadid="acc", costcenter="dna"),
         ]
         rep = build_report(r, Rules.load(RULES), "2026-12", {})
-        note = next(w for w in rep["warnings"] if "more than one costcenter" in w)
+        note = next(
+            w for w in rep["tagFindings"] if "more than one costcenter" in w
+        )  # a tag finding
         self.assertIn(
             "CC-ACC (cosmos-azeu-aip-acc-aif-dev); dna (ca-azeu-aip-acc-cae-agt-dev, ca-azeu-aip-acc-trc-agt-dev)",
             note,
@@ -677,68 +693,28 @@ class CostCentreCallOut(unittest.TestCase):
         self.assertIn("a single value per use case", note)
 
 
-class SharedByDesignList(unittest.TestCase):
-    """rules.json sharedByDesign: shared resources split by the agreed rule on purpose (AI Search for now)."""
+class SearchWithoutUsage(unittest.TestCase):
+    """AI Search with no usage recorded is kept by the platform, with the reason. (rules.json's sharedByDesign list,
+    which split resources by the rule on purpose, is gone with the rule.)"""
 
-    def setUp(self):
-        self.search = row(
-            10.5,
-            "srch-azeu-aip-shd-aif-dev",
-            workloadid="platform-shared",
-            costcenter="dna",
-            chargebackmodel="shared-consumption",
-            sharedresource="true",
+    def test_no_usage_means_the_platform_keeps_it_with_the_reason(self):
+        search = typed(10.5, SEARCH_ID, "microsoft.search/searchservices", **SHARED)
+        rep = build_report(
+            [rows()[0], rows()[1], search], Rules.load(RULES), "2026-12", {}
         )
-
-    def report(self, usage_):
-        rules = replace(
-            Rules.load(RULES), shared_by_design=frozenset({"srch-azeu-aip-shd-aif-dev"})
-        )
-        return build_report(
-            [rows()[0], rows()[1], self.search], rules, "2026-12", usage_
-        )
-
-    def resource(self, rep):
-        return next(
-            r
-            for r in rep["sharedChargeback"]["resources"]
-            if r["resource"] == "srch-azeu-aip-shd-aif-dev"
-        )
-
-    def test_split_by_the_rule_labelled_and_silent(self):
-        rep = self.report({})
-        r = self.resource(rep)
+        [r] = rep["sharedChargeback"]["resources"]
         self.assertEqual(
-            (
-                r["method"],
-                r["measuredAmount"],
-                r["sharedByDesignAmount"],
-                r["ruleAmount"],
-            ),
-            ("shared by design", 0.0, 10.5, 0.0),
+            (r["method"], r["allocations"], r["keptByPlatform"]),
+            ("kept by the platform", [], 10.5),
         )
-        self.assertEqual(workbook.method_text(r), "shared by design")
-        alloc = {a["workloadid"]: a["amount"] for a in r["allocations"]}
-        self.assertEqual(
-            alloc, {"acc": round(10.5 * 0.75, 2), "tst": round(10.5 * 0.25, 2)}
-        )  # direct 60 : 20
-        self.assertFalse(any("srch-azeu-aip-shd-aif-dev" in w for w in rep["warnings"]))
-        self.assertTrue(rep["reconciles"])
+        self.assertIn("AI Search usage couldn't be read this month", r["keptReason"])
 
-    def test_the_list_wins_over_any_usage_collected(self):
-        rep = self.report(
-            {
-                "srch-azeu-aip-shd-aif-dev": {
-                    "signal": "AI Search queries per index",
-                    "units": {"ks-file-52-index": 4},
-                }
-            }
+    def test_the_rules_file_has_no_shared_by_design_list(self):
+        import json
+
+        self.assertNotIn(
+            "sharedByDesign", json.loads(RULES.read_text(encoding="utf-8"))
         )
-        self.assertEqual(self.resource(rep)["method"], "shared by design")
-        self.assertFalse(any("ks-file-52-index" in w for w in rep["warnings"]))
-
-    def test_the_rules_file_lists_nothing_ai_search_is_condition_based(self):
-        self.assertEqual(Rules.load(RULES).shared_by_design, frozenset())
 
 
 SEARCH_ID = "/subscriptions/s/resourcegroups/rg-azeu-aip-shd-dev/providers/microsoft.search/searchservices/srch-azeu-aip-shd-aif-dev"
@@ -907,7 +883,7 @@ class AiSearchConditions(unittest.TestCase):
             notes[0],
         )
 
-    def test_unreadable_sizes_and_no_logs_fall_back_to_the_rule_with_a_note(self):
+    def test_unreadable_sizes_and_no_logs_the_platform_keeps_it_with_a_note(self):
         def unreachable(service):
             raise ConnectionError("timed out")
 
@@ -916,7 +892,7 @@ class AiSearchConditions(unittest.TestCase):
                 self.settings(), "2026-12", None, None, index_reader=unreachable
             )
         self.assertNotIn("srch-azeu-aip-shd-aif-dev", u)
-        self.assertIn("split by the agreed rule.", notes[0])
+        self.assertIn("kept by the platform.", notes[0])
 
     def test_the_split_by_index_size_and_the_call_out(self):
         search = typed(10.5, SEARCH_ID, "microsoft.search/searchservices", **SHARED)
@@ -936,21 +912,21 @@ class AiSearchConditions(unittest.TestCase):
                 }
             },
         )
-        r = next(
-            x
-            for x in rep["sharedChargeback"]["resources"]
-            if x["resource"] == "srch-azeu-aip-shd-aif-dev"
-        )
         self.assertEqual(
-            (r["measuredAmount"], r["ruleAmount"]), (8.4, 2.1)
+            parts(rep, "srch-azeu-aip-shd-aif-dev"), (8.4, 0.0, 2.1)
         )  # 80% named, 20% not
-        notes = " ".join(rep["warnings"])
-        self.assertIn(
-            "Unmatched: ks-file-52-index (15.0%), ks-file-166-index (5.0%).", notes
+        waiting = awaiting(rep, "srch-azeu-aip-shd-aif-dev")
+        self.assertEqual(
+            waiting["items"],
+            [
+                {"item": "ks-file-52-index", "percent": 15.0},
+                {"item": "ks-file-166-index", "percent": 5.0},
+            ],
         )
+        self.assertIn("tagging standard, section 5.2", waiting["fix"])
         self.assertTrue(rep["reconciles"])
 
-    def test_no_named_index_means_the_rule_with_every_index_called_out(self):
+    def test_no_named_index_means_all_of_it_awaits_mapping(self):
         search = typed(10.5, SEARCH_ID, "microsoft.search/searchservices", **SHARED)
         rep = build_report(
             [rows()[0], rows()[1], search],
@@ -963,16 +939,15 @@ class AiSearchConditions(unittest.TestCase):
                 }
             },
         )
-        r = next(
-            x
-            for x in rep["sharedChargeback"]["resources"]
-            if x["resource"] == "srch-azeu-aip-shd-aif-dev"
-        )
-        self.assertEqual(r["method"], "rule")
-        self.assertIn(
-            "none matches a use case in rules.json; split by the agreed rule. Unmatched: ks-file-52-index (75.0%), "
-            "ks-file-796-index (25.0%).",
-            " ".join(rep["warnings"]),
+        self.assertEqual(
+            parts(rep, "srch-azeu-aip-shd-aif-dev"), (0.0, 0.0, 10.5)
+        )  # charged to no one
+        self.assertEqual(
+            awaiting(rep, "srch-azeu-aip-shd-aif-dev")["items"],
+            [
+                {"item": "ks-file-52-index", "percent": 75.0},
+                {"item": "ks-file-796-index", "percent": 25.0},
+            ],
         )
 
 

@@ -51,7 +51,7 @@ class Service(unittest.TestCase):
         self.assertTrue(r.partial)
         self.assertEqual(r.file_name, "aip-chargeback-2026-11-month-to-date.xlsx")
 
-    def test_failed_usage_collection_falls_back_to_the_rule(self):
+    def test_failed_usage_collection_the_platform_keeps_what_needs_usage(self):
         def broken(settings, period):
             raise RuntimeError("no access")
 
@@ -67,7 +67,24 @@ class Service(unittest.TestCase):
         self.assertTrue(
             any("Measured usage not collected" in w for w in r.report["warnings"])
         )
-        self.assertEqual(r.report["sharedChargeback"]["measuredPercent"], 0.0)
+        rows = {x["resource"]: x for x in r.report["sharedChargeback"]["resources"]}
+        for name in (
+            "cosmos-azeu-aip-shd-aif-dev",
+            "srch-azeu-aip-shd-aif-dev",
+            "LAW-AZEU-AIP-SHD-DEV",
+        ):
+            self.assertEqual(
+                rows[name]["method"], "kept by the platform", name
+            )  # no use case pays without usage
+            self.assertIn("couldn't be read this month", rows[name]["keptReason"], name)
+        self.assertEqual(
+            rows["ACA-AZEU-AIP-SHD-DEV"]["method"], "follows the apps"
+        )  # needs no collected usage
+        [critical] = [a for a in r.report["attention"] if a["severity"] == "critical"]
+        self.assertEqual(
+            critical["text"],
+            "Some usage couldn't be measured this month, so the platform holds that cost for now.",
+        )
 
     def test_missing_month_raises_no_data(self):
         with self.assertRaises(service.NoData):

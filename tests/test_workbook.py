@@ -1,8 +1,4 @@
 import io
-import json
-import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 from datetime import date
@@ -12,11 +8,10 @@ from openpyxl import load_workbook
 
 import _paths  # noqa: F401
 import factories as sample
+import recalc
 from chargeback.config import Rules, Settings
 from chargeback.store import LocalStore
 from report import service
-
-RECALC = Path("/mnt/skills/public/xlsx/scripts/recalc.py")
 
 
 def make_result(days=30, today=date(2026, 12, 2)):
@@ -54,6 +49,7 @@ class Workbook(unittest.TestCase):
                 "By cost centre",
                 "Shared platform",
                 "Shared chargeback",
+                "Awaiting mapping",
                 "Tag compliance",
                 "Notes",
             ],
@@ -67,21 +63,28 @@ class Workbook(unittest.TestCase):
             if s.cell(r, 1).value
         }
         cc, direct, foundry, share, pct, total = rows["acc"]
-        e = EXPECTED  # one use case (acc): it takes the whole shared pool
+        e = EXPECTED  # acc pays its measured share only; the platform keeps the rest
         self.assertEqual(cc, "dna")
+        share_e = e["sharedShare"]["acc"]
         for got, want in (
             (direct, e["direct"]["acc"]),
             (foundry, e["fromProject"]["acc"]),
-            (share, e["sharedPool"]),
-            (total, e["direct"]["acc"] + e["sharedPool"]),
+            (share, share_e),
+            (total, e["direct"]["acc"] + share_e),
             (rows["Total"][5], e["total"]),
             (
                 rows["Kept by the platform (platform-baseline)"][1],
                 e["platformBaseline"],
             ),
+            (
+                rows["Kept by the platform (shared, usage per consumer not recorded)"][
+                    1
+                ],
+                e["keptByPlatform"],
+            ),
         ):
             self.assertAlmostEqual(got, want, places=2)
-        self.assertAlmostEqual(pct, 1.0)
+        self.assertAlmostEqual(pct, share_e / e["sharedPool"], places=4)
 
     def test_totals_are_formulas_with_stored_values(self):
         f = self.wb_formulas["Summary"]
@@ -99,7 +102,9 @@ class Workbook(unittest.TestCase):
         e = EXPECTED
         want = {
             "Total cost": e["total"],
-            "Charged to use cases": round(e["direct"]["acc"] + e["sharedPool"], 2),
+            "Charged to use cases": round(
+                e["direct"]["acc"] + e["sharedShare"]["acc"], 2
+            ),
             "Shared pool (shared-consumption)": e["sharedPool"],
             "Unattributed cost": e["unattributed"],
         }
@@ -146,48 +151,58 @@ class Workbook(unittest.TestCase):
                 "Resource",
                 "Service",
                 "Method",
-                "Signal",
+                "Basis",
                 "Shared cost",
                 "Charged to acc",
-                "Not allocated",
+                "Kept by the platform",
                 "Agent split (measured)",
             ],
         )
         total_row = next(r for r in range(5, 30) if sc.cell(r, 1).value == "Total")
+        e = EXPECTED  # nothing awaits mapping here, so the sheet holds the whole shared pool
+        self.assertAlmostEqual(sc.cell(total_row, 5).value, e["sharedPool"], places=2)
         self.assertAlmostEqual(
-            sc.cell(total_row, 5).value, EXPECTED["sharedPool"], places=2
-        )  # the whole shared pool
+            sc.cell(total_row, 6).value, e["sharedShare"]["acc"], places=2
+        )  # acc's measured share
         self.assertAlmostEqual(
-            sc.cell(total_row, 6).value, EXPECTED["sharedPool"], places=2
-        )  # one use case: all of it
+            sc.cell(total_row, 7).value, e["keptByPlatform"], places=2
+        )  # the rest, with reasons
         names = [sc.cell(r, 1).value for r in range(5, total_row)]
         self.assertIn("srch-azeu-aip-shd-aif-dev", names)
         self.assertIn("cosmos-azeu-aip-shd-aif-dev", names)
+        methods = {
+            sc.cell(r, 1).value: sc.cell(r, 3).value for r in range(5, total_row)
+        }  # no usage in this sample:
         self.assertEqual(
-            {sc.cell(r, 3).value for r in range(5, total_row)}, {"rule"}
-        )  # no usage in this sample
+            methods["ACA-AZEU-AIP-SHD-DEV"], "follows the apps"
+        )  # the environment follows them
+        self.assertEqual(
+            methods["srch-azeu-aip-shd-aif-dev"], "kept by the platform"
+        )  # the rest is kept, each with why
+        self.assertIn(
+            "couldn't be read",
+            sc.cell(
+                next(
+                    r
+                    for r in range(5, total_row)
+                    if sc.cell(r, 1).value == "srch-azeu-aip-shd-aif-dev"
+                ),
+                4,
+            ).value,
+        )
 
     def test_tag_compliance_lists_untagged_resource(self):
         c = self.wb_values["Tag compliance"]
         names = [c.cell(r, 1).value for r in range(8, 20)]
         self.assertIn("azeuaipshddev", names)
 
-    @unittest.skipUnless(
-        RECALC.exists() and shutil.which("soffice"),
-        "LibreOffice recalculation not available",
-    )
+    @unittest.skipUnless(recalc.AVAILABLE, "LibreOffice not installed")
     def test_libreoffice_recalculation_has_no_errors_and_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "r.xlsx")
             path.write_bytes(self.result.content)
-            out = subprocess.run(
-                [sys.executable, str(RECALC), str(path), "60"],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            res = json.loads(out.stdout)
-            self.assertEqual((res["status"], res["total_errors"]), ("success", 0))
+            path, errors = recalc.recalculate(path, Path(tmp, "recalculated"))
+            self.assertEqual(errors, [])
             recalculated = load_workbook(path, data_only=True)["Summary"]
             total_row = next(
                 r for r in range(16, 25) if recalculated.cell(r, 1).value == "Total"

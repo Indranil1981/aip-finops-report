@@ -3,6 +3,7 @@ Tag checks follow the AI Platform Resource Tagging Standard v1.0, whose allowed 
 
 import io
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -417,7 +418,9 @@ class EndToEndThroughTheService(unittest.TestCase):
 
 
 class PolicyCallOuts(unittest.TestCase):
-    def test_what_each_use_case_pays_through_the_rule(self):
+    def test_a_use_case_never_pays_for_a_resource_it_doesnt_use(self):
+        """The principle: each use case pays its measured share of a shared resource, and nothing for one it doesn't
+        use. FinOps is a use case like any other; usage that isn't recorded is kept by the platform, with the reason."""
         rows = [
             acc(30, "ca-acc-dev"),
             row(10, "func-finops-dev", workloadid="finops", costcenter="CC-FIN"),
@@ -430,17 +433,28 @@ class PolicyCallOuts(unittest.TestCase):
                 "units": {"aip-acc/acc-trc": 100},
             }
         }
-        policy = build_report(rows, RULES, "2026-12", usage, today=TODAY)["policy"]
+        rep = build_report(rows, RULES, "2026-12", usage, today=TODAY)
+        shares = {s["workloadid"]: s["sharedShare"] for s in rep["statement"]}
+        self.assertEqual(
+            shares, {"acc": 40.0, "finops": 0.0}
+        )  # finops uses neither: it pays nothing
         self.assertIn(
-            "'acc' pays 15.00 of shared cost through the agreed rule (proportional) for 1 shared resource(s) "
-            "where it has no measured usage of its own (largest: srch-x 15.00).",
-            one(policy, "'acc' pays"),
+            "Kept by the platform: 20.00 of shared cost on 1 resource(s) whose usage per consumer isn't "
+            "recorded (largest: srch-x 20.00). Each reason is on Shared chargeback.",
+            one(rep["policy"], "Kept by the platform"),
         )
-        self.assertIn(
-            "'finops' pays 5.00 of shared cost through the agreed rule (proportional) for 1 shared resource(s) "
-            "where it has no measured usage of its own (largest: srch-x 5.00).",
-            one(policy, "'finops' pays"),
+        usage["cosmos-x"]["units"]["aip-finops/finops-state"] = (
+            25  # now finops uses a quarter of Cosmos DB
         )
+        shares = {
+            s["workloadid"]: s["sharedShare"]
+            for s in build_report(rows, RULES, "2026-12", usage, today=TODAY)[
+                "statement"
+            ]
+        }
+        self.assertEqual(
+            shares, {"acc": 32.0, "finops": 8.0}
+        )  # 100 : 25 of 40, exactly its usage
 
     def test_unattributed_cost_is_charged_to_no_one(self):
         rows = [acc(10, "ca-acc-dev"), row(4.5, "untagged-thing", workloadid=None)]
@@ -450,6 +464,9 @@ class PolicyCallOuts(unittest.TestCase):
         )
 
     def test_a_use_case_charged_only_through_usage_and_not_registered(self):
+        rules = replace(
+            RULES, usage_mapping=RULES.usage_mapping + [("tst-", "tst", "")]
+        )  # mapped, but not registered
         rows = [
             acc(10, "ca-acc-dev"),
             platform(30, "cosmos-x", service="data-platform"),
@@ -460,10 +477,12 @@ class PolicyCallOuts(unittest.TestCase):
                 "units": {"aip-tst/tst-telemetry": 100, "aip-acc/acc-trc": 100},
             }
         }
-        warnings = build_report(rows, RULES, "2026-12", usage, today=TODAY)["warnings"]
+        findings = build_report(rows, rules, "2026-12", usage, today=TODAY)[
+            "tagFindings"
+        ]
         self.assertIn(
             "It isn't a registered use case in tagging standard v1.0 (section 4.2: acc, finops).",
-            one(warnings, "Use case 'tst' is charged"),
+            one(findings, "Use case 'tst' is charged"),
         )
 
 
@@ -471,18 +490,20 @@ class MethodParts(unittest.TestCase):
     def test_no_parts_for_a_resource_without_cost(self):
         from chargeback.engine import _method_parts
 
-        self.assertEqual(_method_parts(0.0, 1.0, 0.0, 0.0), [])
+        self.assertEqual(_method_parts(0.0, [("charged by usage", 1.0)]), [])
         self.assertEqual(
-            _method_parts(10.0, 8.79, 0.0, 1.21),
+            _method_parts(
+                10.0, [("charged by usage", 8.79), ("kept by the platform", 1.21)]
+            ),
             [
-                {"label": "measured", "percent": 87.9},
-                {"label": "rule", "percent": 12.1},
+                {"label": "charged by usage", "percent": 87.9},
+                {"label": "kept by the platform", "percent": 12.1},
             ],
         )
 
 
 class NotesSheet(unittest.TestCase):
-    def test_sections_and_their_lines(self):
+    def test_figure_first_then_only_warnings_and_policy(self):
         import openpyxl
 
         rep = build_report(
@@ -495,27 +516,47 @@ class NotesSheet(unittest.TestCase):
             {},
             today=TODAY,
         )
-        ws = openpyxl.load_workbook(
+        book = openpyxl.load_workbook(
             io.BytesIO(workbook.build(rep, "December 2026", True))
-        )["Notes"]
+        )
+        ws = book["Notes"]
         titles = [ws.cell(r, 1).value for r in range(1, 80) if ws.cell(r, 1).value]
-        for title in (
-            "Warnings",
-            "Tag findings (tagging standard v1.0)",
-            "Policy",
+        for title in ("Where the cost went", "Warnings", "Policy"):
+            self.assertIn(title, titles)
+        for gone in (
             "Open decisions",
             "Not checked by this report",
+            "Direct cost",
+            "Rounding",
         ):
-            self.assertIn(title, titles)
-        texts = [ws.cell(r, 2).value or "" for r in range(1, 80)]
-        self.assertTrue(any("Tag service = 'devops'" in t for t in texts))
-        self.assertTrue(any("carry costcenter 'dna'" in t for t in texts))
-        self.assertTrue(any(t.endswith("Owner: FinOps POC lead.") for t in texts))
-        self.assertIn(workbook.NOT_CHECKED[0], texts)
+            self.assertNotIn(gone, titles)  # in the README now
+        self.assertFalse(
+            any(str(t).startswith("Tag findings") for t in titles)
+        )  # on Tag compliance now
+        self.assertEqual(len(ws._charts), 1)  # the figure
+        total_row = next(r for r in range(1, 40) if ws.cell(r, 1).value == "Total")
+        self.assertEqual(
+            ws.cell(total_row, 2).value, f"=SUM(B8:B{total_row - 1})"
+        )  # adds up to the report's total
+        amounts = [ws.cell(r, 2).value for r in range(8, total_row)]
+        self.assertEqual(round(sum(amounts), 2), rep["totals"]["total"])
+        tags = [book["Tag compliance"].cell(r, 1).value or "" for r in range(1, 80)]
+        self.assertTrue(any("Tag service = 'devops'" in t for t in tags))
+        self.assertTrue(any("carry costcenter 'dna'" in t for t in tags))
+        everything = [
+            str(c.value)
+            for sheet in book.worksheets
+            for r in sheet.iter_rows()
+            for c in r
+            if c.value
+        ]
+        self.assertFalse(
+            any("Owner:" in t for t in everything)
+        )  # no open decisions anywhere
 
 
 class Email(unittest.TestCase):
-    def test_the_email_counts_what_the_notes_sheet_holds(self):
+    def test_the_email_doesnt_list_or_count_the_notes(self):
         report = {
             "totals": {
                 "total": 1.0,
@@ -525,11 +566,10 @@ class Email(unittest.TestCase):
                 "unattributed": 0.0,
             },
             "reconciles": True,
-            "warnings": [],
+            "warnings": ["w"],
             "currency": "GBP",
             "tagFindings": ["a", "b"],
             "policy": ["c"],
-            "openDecisions": [{"decision": "d"}] * 4,
         }
         result = SimpleNamespace(
             report=report,
@@ -552,11 +592,15 @@ class Email(unittest.TestCase):
             .get_body(preferencelist=("plain",))
             .get_content()
         )
-        self.assertIn(
-            "Also in the Notes sheet: 2 tag finding(s) against the tagging standard, 1 policy note(s), "
-            "4 open decision(s).",
-            body,
-        )
+        for absent in (
+            "Also in the Notes sheet",
+            "tag finding",
+            "policy note",
+            "open decision",
+            "Notes (",
+        ):
+            self.assertNotIn(absent, body)
+        self.assertIn("The full workbook, with every detail, is attached.", body)
 
 
 if __name__ == "__main__":

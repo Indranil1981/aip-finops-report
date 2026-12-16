@@ -56,4 +56,4 @@ extend-exclude = [".python_packages"]
 select = ["E4", "E7", "E9", "F", "I", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["chargeback", "report", "function_app", "factories", "_paths"]
+known-first-party = ["chargeback", "report", "function_app", "factories", "recalc", "_paths"]

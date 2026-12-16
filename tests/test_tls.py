@@ -181,7 +181,10 @@ class ThroughAProxy(unittest.TestCase):
 
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        run = lambda *a: subprocess.run(list(a), check=True, capture_output=True)  # noqa: E731
+
+        def run(*a):
+            return subprocess.run(list(a), check=True, capture_output=True)
+
         run(
             "openssl",
             "req",

@@ -215,8 +215,8 @@ def _not_collected(
     notes: list, what: str, exc: BaseException, access_hint: str, host: str = ""
 ) -> None:
     notes.append(
-        f"{what} usage not collected ({short_reason(exc, access_hint, host)}); its cost was split by the agreed "
-        "rule."
+        f"{what} usage not collected ({short_reason(exc, access_hint, host)}); the platform keeps its cost this "
+        "month."
     )
     log.warning(
         "%s usage not collected (%s): %s", what, type(exc).__name__, exc, exc_info=exc
@@ -230,7 +230,7 @@ def _rows(resp, notes: list, what: str) -> list:
         tables = getattr(resp, "partial_data", None) or []
         error = getattr(resp, "partial_error", None)
         notes.append(
-            f"{what} usage partially collected; the rest of its cost was split by the agreed rule."
+            f"{what} usage partially collected; its cost was split by the usage that was read."
         )
         log.warning("%s usage partially collected: %s", what, error)
     return [(r[0], r[1]) for t in tables for r in t.rows]
@@ -329,7 +329,7 @@ def collect(
                 "consumed": consumed,
             }
     # AI Search: by index size when the service can be read (its cost is fixed capacity, which indexes occupy); else
-    # by search queries per index from its logs; else the agreed rule. Each fallback is noted with its reason.
+    # by search queries per index from its logs; else the platform keeps it. Each fallback is noted with its reason.
     for name in settings.usage_search_services:
         if index_reader:
             try:
@@ -343,7 +343,7 @@ def collect(
                 then = (
                     "split by search queries instead"
                     if settings.usage_law_workspace_id
-                    else "split by the agreed rule"
+                    else "kept by the platform"
                 )
                 notes.append(
                     f"AI Search ({name}) index sizes not read "
@@ -411,7 +411,7 @@ def collect(
             except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
                 notes.append(
                     f"Foundry projects of {resource_name(account)} not read ({short_reason(exc, 'Reader')}); "
-                    "agent storage can't be matched to projects, so it's split by the agreed rule."
+                    "agent storage can't be matched to projects, so it awaits mapping."
                 )
                 log.warning(
                     "Foundry projects of %s not read (%s): %s",

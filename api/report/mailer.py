@@ -32,6 +32,8 @@ XLSX_TYPE = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.she
 SECURITY_MODES = ("starttls", "ssl", "none")
 DEFAULT_SUBJECT = "{prefix}{environment}: {period_label}{month_to_date}"  # environment: " (DEV)", or empty
 DEFAULT_FOOTER = "This email was sent automatically by the AI Platform FinOps report."
+DEFAULT_GREETING = "Dear all,"
+DEFAULT_SIGN_OFF = "Thanks and Regards,\nDT AI Platform Team"  # "\n" starts a new line
 SUBJECT_FIELDS = (
     "prefix",
     "environment",
@@ -85,6 +87,8 @@ class MailSettings:
     subject_template: str = DEFAULT_SUBJECT
     intro: str = ""
     footer: str = DEFAULT_FOOTER
+    greeting: str = DEFAULT_GREETING
+    sign_off: str = DEFAULT_SIGN_OFF
     max_notes: int = 10
     attach_workbook: bool = True
     max_attachment_mb: float = 10.0
@@ -149,6 +153,10 @@ class MailSettings:
             subject_template=text("REPORT_SUBJECT_TEMPLATE", DEFAULT_SUBJECT),
             intro=text("REPORT_INTRO"),
             footer=text("REPORT_FOOTER", DEFAULT_FOOTER),
+            greeting=text("REPORT_GREETING", DEFAULT_GREETING),
+            sign_off=text("REPORT_SIGN_OFF", DEFAULT_SIGN_OFF).replace(
+                "\\n", "\n"
+            ),  # "\n" in the setting: a new line
             max_notes=number("REPORT_MAX_NOTES", 10),
             attach_workbook=flag("REPORT_ATTACH_WORKBOOK", True),
             max_attachment_mb=number("REPORT_MAX_ATTACHMENT_MB", 10.0, float),
@@ -255,6 +263,167 @@ def subject(result, settings: MailSettings) -> str:
     )
 
 
+COLOURS = {
+    "Charged to use cases": "#2E75B6",
+    "Kept by the platform": "#9DC3E6",
+    "Awaiting mapping": "#F4B183",
+    "Unattributed": "#BFBFBF",
+}
+ATTENTION_LIMIT = (
+    3  # stakeholders see at most three lines; everything else is in the workbook
+)
+WIDTH = 600  # the dashboard's width in pixels (a common width for email)
+COLUMN_PX, GAP_PX = 290, 20  # two columns side by side, so everything fits on one page
+BAR_PX = 110  # the longest bar in a column, in pixels
+NAME_PX = 95  # the name beside each bar
+HEADER_BG, TILE_BG = "#1F3864", "#EEF3F9"
+SERVICE_COLOUR, DAILY_COLOUR = "#5B9BD5", "#2E75B6"
+DAILY_LEVELS, DAILY_CELL_PX = 4, 8  # the daily chart: 4 levels of 8 pixels
+TOP_N = 3  # the top services and shared resources shown
+
+
+def cost_split(rep: dict) -> list:
+    """Where the cost went: the parts that add up to the total, largest meaning first. Zero parts are left out."""
+    t = rep["totals"]
+    parts = [
+        ("Charged to use cases", t["chargedToUseCases"]),
+        (
+            "Kept by the platform",
+            round(t["platformBaseline"] + t.get("keptByPlatform", 0.0), 2),
+        ),
+        ("Awaiting mapping", t.get("awaitingMapping", 0.0)),
+        ("Unattributed", t["unattributed"]),
+    ]
+    return [(label, amount) for label, amount in parts if amount]
+
+
+def share_text(amount: float, total: float) -> str:
+    """A part's share of the total for people: "57%", or "<1%" for a real amount that would round to 0%."""
+    if not total:
+        return ""
+    pct = 100 * amount / total
+    return "<1%" if 0 < abs(pct) < 0.5 else f"{pct:.0f}%"
+
+
+def attention(rep: dict, limit: int) -> list:
+    """At most `limit` lines that matter, critical first, then the largest amounts."""
+    order = {"critical": 0, "high": 1}
+    items = sorted(
+        rep.get("attention", []),
+        key=lambda a: (order.get(a.get("severity"), 9), -abs(a.get("amount") or 0)),
+    )
+    return [a["text"] for a in items[:limit]]
+
+
+SERVICE_NAMES = {  # the tagging standard's service values, in plain words for business readers
+    "app-runtime": "Applications",
+    "ai-gateway": "AI gateway",
+    "model-hosting": "AI models",
+    "knowledge-retrieval": "Search",
+    "document-store": "Document storage",
+    "data-platform": "Databases",
+    "integration": "Integration",
+    "secrets": "Security keys",
+    "observability": "Monitoring",
+    "container-registry": "Container images",
+    "network": "Networking",
+    "security": "Security",
+}
+
+
+def kpis(rep: dict) -> list:
+    """The four headline figures: (label, amount). Not yet assigned = awaiting mapping + unattributed."""
+    t = rep["totals"]
+    return [
+        ("Total cost", t["total"]),
+        ("Charged to use cases", t["chargedToUseCases"]),
+        (
+            "Held by the platform",
+            round(t["platformBaseline"] + t.get("keptByPlatform", 0.0), 2),
+        ),
+        (
+            "Not yet assigned",
+            round(t.get("awaitingMapping", 0.0) + t["unattributed"], 2),
+        ),
+    ]
+
+
+def top_services(rep: dict, n: int = TOP_N) -> list:
+    """What the money is spent on: the whole platform's cost by service, in plain words, largest first."""
+    totals = {}
+    b = rep.get("breakdowns", {})
+    for x in b.get("byService", []) + b.get("sharedByService", []):
+        name = SERVICE_NAMES.get(
+            x["service"], (x["service"] or "Other").replace("-", " ").capitalize()
+        )
+        totals[name] = totals.get(name, 0.0) + x["cost"]
+    return sorted(
+        ((k, round(v, 2)) for k, v in totals.items() if v),
+        key=lambda kv: (-kv[1], kv[0]),
+    )[:n]
+
+
+def _day_label(day: str) -> str:
+    months = (
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    )
+    return f"{int(day[8:10])} {months[int(day[5:7]) - 1]}" if len(day) >= 10 else day
+
+
+def _bars(items: list, cur: str, total: float, colour: str) -> str:
+    """Rows of name, bar and amount inside one panel column: [(name, amount)], the longest bar BAR_PX pixels."""
+    largest = max((a for _, a in items), default=0.0) or 1.0
+    rows = ""
+    for name, amount in items:
+        w = max(1, round(BAR_PX * max(amount, 0.0) / largest))
+        rows += (
+            f"<tr><td width='{NAME_PX}' style='padding:3px 6px 3px 0;font-size:12px'>{html.escape(name)}</td>"
+            f"<td width='{BAR_PX}' style='padding:3px 0'><table cellpadding='0' cellspacing='0'><tr>"
+            f"<td width='{w}' height='12' bgcolor='{colour}' style='font-size:1px;line-height:1px'>&nbsp;</td>"
+            f"</tr></table></td>"
+            f"<td style='padding:3px 0 3px 6px;font-size:12px;white-space:nowrap'><b>{html.escape(_money(amount, cur))}</b> "
+            f"<span style='color:#666'>{share_text(amount, total)}</span></td></tr>"
+        )
+    return f"<table width='{COLUMN_PX}' cellpadding='0' cellspacing='0'>{rows}</table>"
+
+
+def _daily_chart(daily: list) -> str:
+    """Daily cost as a column chart: a grid of table cells, each column filled from the bottom to its level."""
+    if not daily:
+        return ""
+    top = max(d["cost"] for d in daily) or 1.0
+    width = max(3, min(9, (COLUMN_PX - 10) // len(daily)))
+    levels = [round(DAILY_LEVELS * max(d["cost"], 0.0) / top) for d in daily]
+    grid = "".join(
+        "<tr>"
+        + "".join(
+            f"<td width='{width}' height='{DAILY_CELL_PX}'"
+            + (f" bgcolor='{DAILY_COLOUR}'" if lvl >= DAILY_LEVELS - r else "")
+            + f" style='height:{DAILY_CELL_PX}px;font-size:1px;line-height:1px;mso-line-height-rule:exactly;"
+            "border-right:1px solid #FFFFFF'>&nbsp;</td>"
+            for lvl in levels
+        )
+        + "</tr>"
+        for r in range(DAILY_LEVELS)
+    )
+    return f"<table class='daily' cellpadding='0' cellspacing='0' style='border-collapse:collapse'>{grid}</table>"
+
+
+def _panel(title: str, body: str) -> str:
+    return f"<p style='margin:0 0 6px;font-size:13px;color:#1F3864'><b>{html.escape(title)}</b></p>{body}"
+
+
 def build_message(
     result,
     settings: MailSettings,
@@ -264,85 +433,144 @@ def build_message(
     attach: bool = True,
     no_attachment_reason: str = "",
 ) -> EmailMessage:
-    """The email: optional intro, a short summary in plain text and HTML, and the workbook attached (when allowed)."""
+    """The email for business stakeholders, on one page, each figure once: the month and whether the figures match the
+    Azure bill; four headline figures; then two columns: cost by use case beside daily cost, and what the money is
+    spent on beside the points to note. Plain words throughout; every detail is in the attached workbook."""
     rep, t = result.report, result.report["totals"]
     cur = rep.get("currency", "")
     when = " (month to date)" if result.partial else ""
-    lines = [
-        ("Total cost", _money(t["total"], cur)),
-        ("Charged to use cases", _money(t["chargedToUseCases"], cur)),
-        ("Kept by the platform", _money(t["platformBaseline"], cur)),
-        ("Unattributed (missing tags)", _money(t["unattributed"], cur)),
+    total = t["total"] or 0.0
+    ok = rep["reconciles"]
+    matches = "Matches the Azure bill" if ok else "Doesn't match the Azure bill"
+    notes = attention(rep, min(ATTENTION_LIMIT, settings.max_notes))
+    use_cases = [
+        (s["workloadid"].upper(), s["total"]) for s in rep.get("statement", [])
     ]
-    status = (
-        "The statement reconciles with the Azure bill."
-        if rep["reconciles"]
-        else "WARNING: the statement does not reconcile with the Azure bill. See the Notes sheet."
-    )
-    warnings, limit = rep.get("warnings", []), settings.max_notes
-    shown = warnings[:limit]
+    daily = rep.get("daily", [])
+    services = top_services(rep)
+    env = (rep.get("environment") or "").upper()
+    month = f"{result.period_label}{when}" + (f" · {env}" if env else "")
     attachment_line = (
-        "The workbook is attached."
+        "The full workbook, with every detail, is attached."
         if attach
         else f"The workbook is not attached ({no_attachment_reason}). Ask the FinOps team for a copy, or download it from the report."
     )
+    opening = (
+        f"Please find below the latest AI Platform cost summary. {attachment_line}"
+    )
+    sign_off = [line.strip() for line in settings.sign_off.split("\n") if line.strip()]
+    average = sum(d["cost"] for d in daily) / len(daily) if daily else 0.0
+    daily_caption = (
+        f"{_day_label(daily[0]['day'])} to {_day_label(daily[-1]['day'])}, average {_money(average, cur)} a day"
+        if daily
+        else ""
+    )
 
-    text = ([settings.intro, ""] if settings.intro else []) + [
-        f"AI Platform chargeback report for {result.period_label}{when}.",
-        "",
+    # ---------------------------------------------------------------- plain text: the same content
+    text = ([settings.greeting, ""] if settings.greeting else []) + [opening, ""]
+    text += [settings.intro, ""] if settings.intro else []
+    text += [
+        f"{month}: the figures {'match' if ok else 'do NOT match'} the Azure bill."
     ]
-    text += [f"{k}: {v}" for k, v in lines]
-    text += ["", status]
-    if warnings and limit:
-        text += ["", f"Notes ({len(warnings)}):"] + [f"- {w}" for w in shown]
-        if len(warnings) > len(shown):
-            text.append(
-                f"- and {len(warnings) - len(shown)} more in the workbook's Notes sheet"
-            )
-    elif warnings:
-        text += ["", f"Notes: {len(warnings)}, listed in the workbook's Notes sheet."]
-    extra = [
-        (
-            len(rep.get("tagFindings", [])),
-            "tag finding(s) against the tagging standard",
-        ),
-        (len(rep.get("policy", [])), "policy note(s)"),
-        (len(rep.get("openDecisions", [])), "open decision(s)"),
+    text += [
+        f"  {label:<22}{_money(a, cur):>14}  {share_text(a, total) if label != 'Total cost' else ''}".rstrip()
+        for label, a in kpis(rep)
     ]
-    extra = [f"{n} {what}" for n, what in extra if n]
-    if extra:
-        text += ["", "Also in the Notes sheet: " + ", ".join(extra) + "."]
-    text += ["", attachment_line]
+    if use_cases:
+        text += ["", "Cost by use case:"] + [
+            f"  {n:<22}{_money(a, cur):>14}  {share_text(a, total)}"
+            for n, a in use_cases
+        ]
+    if daily:
+        text += ["", f"Daily cost: {daily_caption}."]
+    if services:
+        text += ["", "What the money is spent on:"] + [
+            f"  {n:<22}{_money(a, cur):>14}  {share_text(a, total)}"
+            for n, a in services
+        ]
+    text += ["", "Points to note:"] + (
+        [f"- {a}" for a in notes] or ["- Nothing needs attention this month."]
+    )
+    if sign_off:
+        text += [""] + sign_off
     if settings.footer:
         text += ["", settings.footer]
 
-    rows = "".join(
-        f"<tr><td style='padding:2px 12px 2px 0'>{html.escape(k)}</td>"
-        f"<td style='padding:2px 0;text-align:right'><b>{html.escape(v)}</b></td></tr>"
-        for k, v in lines
+    # ---------------------------------------------------------------- HTML: one page, two columns
+    header = (
+        f"<table width='{WIDTH}' cellpadding='0' cellspacing='0'><tr>"
+        f"<td bgcolor='{HEADER_BG}' style='padding:10px 14px;color:#FFFFFF;font-size:15px'><b>AI Platform cost summary</b>"
+        f"<br><span style='font-size:12px'>{html.escape(month)}</span></td>"
+        f"<td width='170' bgcolor='{'#1E7B34' if ok else '#C00000'}' align='center' style='color:#FFFFFF;font-size:12px'>"
+        f"<b>{matches}</b></td></tr></table>"
     )
-    notes = ""
-    if warnings and limit:
-        items = "".join(f"<li>{html.escape(w)}</li>" for w in shown)
-        more = (
-            f"<li>and {len(warnings) - len(shown)} more in the workbook's Notes sheet</li>"
-            if len(warnings) > len(shown)
-            else ""
+    tiles = "".join(
+        ("<td width='8' style='font-size:1px'>&nbsp;</td>" if i else "")
+        + f"<td width='{(WIDTH - 24) // 4}' bgcolor='{TILE_BG}' valign='top' style='padding:8px 10px'>"
+        f"<span style='color:#555;font-size:11px'>{html.escape(label)}</span><br>"
+        f"<span style='font-size:16px;color:#1F3864'><b>{html.escape(_money(amount, cur))}</b></span><br>"
+        f"<span style='color:#666;font-size:11px'>{share_text(amount, total) + ' of the total' if label != 'Total cost' else '&nbsp;'}</span></td>"
+        for i, (label, amount) in enumerate(kpis(rep))
+    )
+    tiles = f"<table width='{WIDTH}' cellpadding='0' cellspacing='0' style='margin-top:10px'><tr>{tiles}</tr></table>"
+    left_top = (
+        _panel("Cost by use case", _bars(use_cases, cur, total, "#2E75B6"))
+        if use_cases
+        else ""
+    )
+    right_top = (
+        _panel(
+            "Daily cost",
+            _daily_chart(daily)
+            + f"<p style='margin:4px 0 0;color:#666;font-size:11px'>"
+            f"{html.escape(daily_caption)}</p>",
         )
-        notes = f"<p><b>Notes ({len(warnings)}):</b></p><ul>{items}{more}</ul>"
-    elif warnings:
-        notes = f"<p>Notes: {len(warnings)}, listed in the workbook's Notes sheet.</p>"
+        if daily
+        else ""
+    )
+    left_bottom = (
+        _panel(
+            "What the money is spent on", _bars(services, cur, total, SERVICE_COLOUR)
+        )
+        if services
+        else ""
+    )
+    right_bottom = _panel(
+        "Points to note",
+        "<ul style='margin:0;padding-left:16px'>"
+        + "".join(
+            f"<li style='font-size:12px;margin-bottom:4px'>{html.escape(a)}</li>"
+            for a in notes
+        )
+        + "</ul>"
+        if notes
+        else "<p style='margin:0;font-size:12px'>Nothing needs attention this month.</p>",
+    )
+    columns = (
+        f"<table width='{WIDTH}' cellpadding='0' cellspacing='0' style='margin-top:16px'>"
+        f"<tr><td width='{COLUMN_PX}' valign='top'>{left_top}</td><td width='{GAP_PX}'>&nbsp;</td>"
+        f"<td width='{COLUMN_PX}' valign='top'>{right_top}</td></tr>"
+        f"<tr><td colspan='3' height='16' style='font-size:1px'>&nbsp;</td></tr>"
+        f"<tr><td width='{COLUMN_PX}' valign='top'>{left_bottom}</td><td width='{GAP_PX}'>&nbsp;</td>"
+        f"<td width='{COLUMN_PX}' valign='top'>{right_bottom}</td></tr></table>"
+    )
+    greeting_html = (
+        f"<p>{html.escape(settings.greeting)}</p>" if settings.greeting else ""
+    )
     intro_html = f"<p>{html.escape(settings.intro)}</p>" if settings.intro else ""
+    sign_off_html = (
+        f"<p style='margin-top:18px'>{'<br>'.join(html.escape(line) for line in sign_off)}</p>"
+        if sign_off
+        else ""
+    )
     footer_html = (
-        f"<p style='color:#666;font-size:12px'>{html.escape(settings.footer)}</p>"
+        f"<p style='color:#888;font-size:11px'>{html.escape(settings.footer)}</p>"
         if settings.footer
         else ""
     )
     body_html = (
-        f"<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px'>{intro_html}"
-        f"<p>AI Platform chargeback report for <b>{html.escape(result.period_label)}</b>{html.escape(when)}.</p>"
-        f"<table>{rows}</table><p>{html.escape(status)}</p>{notes}"
-        f"<p>{html.escape(attachment_line)}</p>{footer_html}</body></html>"
+        f"<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222'>{greeting_html}"
+        f"<p>{html.escape(opening)}</p>{intro_html}{header}{tiles}{columns}{sign_off_html}{footer_html}</body></html>"
     )
 
     msg = EmailMessage()

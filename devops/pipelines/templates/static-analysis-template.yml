@@ -1,0 +1,35 @@
+# Stage template: static analysis, as in aip-acc-tender-response: the pre-commit hooks in .pre-commit-config.yaml
+# over every file: YAML and JSON syntax, final line breaks, trailing whitespace, merge conflict markers, and ruff
+# (lint and formatting, with the rules in pyproject.toml). A hook that finds a problem, or would change a file, fails
+# the stage, and the stages after it don't run.
+# Runs on a Microsoft-hosted agent (ubuntu-latest): it needs no access to private resources. uv installs pre-commit
+# and ruff at the versions locked in uv.lock; pre-commit fetches its standard hooks at the pinned revision.
+parameters:
+  - name: PYTHON_VERSION
+    type: string
+  - name: UV_VERSION            # the uv release used by the pipelines (pip version specifier)
+    type: string
+    default: '0.11.*'
+
+stages:
+  - stage: StaticAnalysis
+    displayName: Static Analysis
+    jobs:
+      - job: static_analysis
+        displayName: Static Analysis
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            displayName: Use Python ${{ parameters.PYTHON_VERSION }}, as in Azure
+            inputs:
+              versionSpec: ${{ parameters.PYTHON_VERSION }}
+
+          - script: python -m pip install "uv==${{ parameters.UV_VERSION }}"
+            displayName: Install uv
+
+          - script: uv sync --locked --only-group dev
+            displayName: Install the locked pre-commit and ruff
+
+          - script: uv run --no-sync pre-commit run --all-files --show-diff-on-failure
+            displayName: Run the pre-commit checks

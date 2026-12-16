@@ -75,22 +75,36 @@ class Proportional(unittest.TestCase):
         ]
         self.rep = build_report(self.rows, Rules(), "2026-11")
 
-    def test_shares_follow_direct_cost(self):
+    def test_unmeasured_shared_cost_is_kept_by_the_platform(self):
+        """No usage is recorded for the shared resource, so no use case pays for it: the platform keeps it."""
         s = {x["workloadid"]: x for x in self.rep["statement"]}
-        self.assertEqual(s["acc"]["direct"], 80.0)
-        self.assertEqual(s["acc"]["sharedShare"], 40.0)  # 80 / 100 of the 50 pool
-        self.assertEqual(s["hrq"]["sharedShare"], 10.0)
-        self.assertEqual(s["acc"]["total"], 120.0)
+        self.assertEqual(
+            (s["acc"]["direct"], s["acc"]["sharedShare"], s["acc"]["total"]),
+            (80.0, 0.0, 80.0),
+        )
+        self.assertEqual(s["hrq"]["sharedShare"], 0.0)
         self.assertEqual(s["hrq"]["costcenter"], "CC-HR")
+        self.assertEqual(self.rep["totals"]["keptByPlatform"], 50.0)
 
     def test_totals_and_reconciliation(self):
         t = self.rep["totals"]
         self.assertEqual(
-            (t["total"], t["sharedPool"], t["platformBaseline"], t["unattributed"]),
-            (165.0, 50.0, 10.0, 5.0),
+            (
+                t["total"],
+                t["sharedPool"],
+                t["platformBaseline"],
+                t["unattributed"],
+                t["keptByPlatform"],
+                t["awaitingMapping"],
+            ),
+            (165.0, 50.0, 10.0, 5.0, 50.0, 0.0),
         )
         self.assertEqual(
-            t["chargedToUseCases"] + t["platformBaseline"] + t["unattributed"],
+            t["chargedToUseCases"]
+            + t["platformBaseline"]
+            + t["unattributed"]
+            + t["keptByPlatform"]
+            + t["awaitingMapping"],
             t["total"],
         )
         self.assertTrue(self.rep["reconciles"])
@@ -125,36 +139,45 @@ class Rules_(unittest.TestCase):
             "2026-11",
         )
         self.assertEqual(rep["totals"]["platformBaseline"], 4.0)
-        self.assertTrue(any("no valid chargebackmodel" in w for w in rep["warnings"]))
+        self.assertTrue(
+            any("no valid chargebackmodel" in w for w in rep["tagFindings"])
+        )  # a tag finding
 
-    def test_fixed_percentages_flag_unknown_use_case(self):
-        rules = Rules(method="fixed", fixed_percentages={"acc": 100.0})
+    def test_the_old_rule_settings_are_ignored(self):
+        """sharedCostMethod and fixedPercentages are gone: shared cost is charged by measured usage only. A rules.json
+        that still has them loads, and they change nothing."""
+        import json
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "rules.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"sharedCostMethod": "fixed", "fixedPercentages": {"acc": 100}}, fh
+                )
+            rules = Rules.load(path)
         rep = build_report(
             [
                 row(10, workloadid="acc", costcenter="dna", service="a"),
-                row(10, workloadid="hrq", costcenter="CC-HR", service="a"),
                 shared(20, "shared-consumption"),
             ],
             rules,
             "2026-11",
         )
-        s = {x["workloadid"]: x["sharedShare"] for x in rep["statement"]}
-        self.assertEqual(s, {"acc": 20.0, "hrq": 0.0})
-        self.assertTrue(
-            any("'hrq' has no fixed percentage" in w for w in rep["warnings"])
+        self.assertEqual(
+            {x["workloadid"]: x["sharedShare"] for x in rep["statement"]}, {"acc": 0.0}
         )
-        self.assertTrue(rep["reconciles"])
+        self.assertEqual(rep["totals"]["keptByPlatform"], 20.0)
 
-    def test_pool_without_use_cases_stays_unallocated(self):
+    def test_a_pool_without_use_cases_is_kept_by_the_platform(self):
         rep = build_report([shared(7, "shared-consumption")], Rules(), "2026-11")
-        self.assertEqual(rep["totals"]["unallocatedShared"], 7.0)
+        self.assertEqual(rep["totals"]["keptByPlatform"], 7.0)
         self.assertTrue(rep["reconciles"])
 
     def test_rules_validation(self):
         with self.assertRaises(ValueError):
-            Rules(method="fixed", fixed_percentages={"acc": 90.0}).validate()
-        with self.assertRaises(ValueError):
-            Rules(method="usage").validate()
+            Rules(cost_column="ListCost").validate()
 
 
 class FoundryProjects(unittest.TestCase):
@@ -209,8 +232,11 @@ class FoundryProjects(unittest.TestCase):
             rep["totals"]["sharedPool"], 10.0
         )  # untagged Foundry usage + AI Search
         self.assertEqual(
-            s["acc"]["sharedShare"], round(10 * 40 / 60, 2)
-        )  # split in proportion to direct cost
+            s["acc"]["sharedShare"], 0.0
+        )  # no usage recorded: no use case pays for it
+        self.assertEqual(
+            rep["totals"]["keptByPlatform"], 10.0
+        )  # the platform keeps it, with the reason
         self.assertTrue(rep["reconciles"])
         cc = {x["costcenter"]: x["cost"] for x in rep["breakdowns"]["byCostCenter"]}
         self.assertEqual(
@@ -224,7 +250,7 @@ class FoundryProjects(unittest.TestCase):
         self.assertEqual(env[("acc", "dev")], 40.0)
         self.assertEqual(env[("platform-shared", "dev")], 10.0)
 
-    def test_unknown_project_is_flagged_and_stays_shared(self):
+    def test_an_unmapped_project_awaits_mapping(self):
         rep = build_report(
             [
                 row(10, workloadid="acc", costcenter="dna", service="a"),
@@ -233,10 +259,15 @@ class FoundryProjects(unittest.TestCase):
             self.rules,
             "2026-11",
         )
-        self.assertEqual(rep["totals"]["sharedPool"], 5.0)
-        self.assertTrue(
-            any("'proj-new'" in w and "isn't mapped" in w for w in rep["warnings"])
+        self.assertEqual(
+            (rep["totals"]["sharedPool"], rep["totals"]["awaitingMapping"]), (5.0, 5.0)
         )
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertEqual(
+            waiting["items"], [{"item": "project proj-new", "percent": 100.0}]
+        )
+        self.assertIn("foundryProjects", waiting["fix"])
+        self.assertTrue(rep["reconciles"])
 
 
 class FoundryAgentsAndAttribution(unittest.TestCase):
@@ -314,7 +345,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
 
 
 class SharedChargebackPerResource(unittest.TestCase):
-    """Each shared resource is charged to use cases with the same weights as the whole shared pool."""
+    """Each shared resource has its own row: what's charged by usage, and what the platform keeps with the reason."""
 
     def shared_resource(self, name, cost, service):
         tags = dict(
@@ -347,38 +378,73 @@ class SharedChargebackPerResource(unittest.TestCase):
             self.shared_resource("stshared", 5, "document-store"),
         ]
 
-    def test_proportional_split_per_resource(self):
+    def test_unmeasured_resources_are_kept_with_their_reason(self):
+        from chargeback.engine import DEFAULT_KEPT_REASON
+
         sc = build_report(self.rows(), Rules(), "2026-11")["sharedChargeback"]
-        self.assertEqual(sc["useCases"], ["acc", "uc2"])
-        by_name = {
-            r["resource"]: {a["workloadid"]: a["amount"] for a in r["allocations"]}
-            for r in sc["resources"]
-        }
-        self.assertEqual(by_name["srch-shared"], {"acc": 6.0, "uc2": 4.0})
-        self.assertEqual(by_name["stshared"], {"acc": 3.0, "uc2": 2.0})
+        self.assertEqual(sc["useCases"], [])
         for r in sc["resources"]:
+            self.assertEqual(
+                (r["method"], r["keptByPlatform"], r["cost"]),
+                ("kept by the platform", r["cost"], r["cost"]),
+            )
+            self.assertEqual(r["keptReason"], DEFAULT_KEPT_REASON)
             self.assertAlmostEqual(
-                sum(a["amount"] for a in r["allocations"]) + r["unallocated"],
+                sum(a["amount"] for a in r["allocations"]) + r["keptByPlatform"],
                 r["cost"],
                 places=2,
             )
 
-    def test_fixed_split_per_resource(self):
-        rules = Rules(method="fixed", fixed_percentages={"acc": 70.0, "uc2": 30.0})
-        sc = build_report(self.rows(), rules, "2026-11")["sharedChargeback"]
-        srch = next(r for r in sc["resources"] if r["resource"] == "srch-shared")
-        self.assertEqual(
-            {a["workloadid"]: a["amount"] for a in srch["allocations"]},
-            {"acc": 7.0, "uc2": 3.0},
+    def test_a_search_service_without_usage_says_why(self):
+        tags = dict(
+            FULL,
+            workloadid="platform-shared",
+            costcenter="CC-AIP",
+            service="knowledge-retrieval",
+            sharedresource="true",
+            chargebackmodel="shared-consumption",
         )
-        self.assertEqual(srch["unallocated"], 0.0)
+        search = CostRow(
+            "2026-11",
+            10,
+            "GBP",
+            "sub",
+            "/r/srch",
+            "srch-shared",
+            "Microsoft.Search/searchServices",
+            "svc",
+            "RG-AZEU-AIP-SHD-DEV",
+            "Usage",
+            tags,
+        )
+        sc = build_report(
+            [
+                row(60, workloadid="acc", costcenter="dna", service="app-runtime"),
+                search,
+            ],
+            Rules(),
+            "2026-11",
+        )["sharedChargeback"]
+        [r] = sc["resources"]
+        self.assertEqual(
+            r["keptReason"],
+            "its AI Search usage couldn't be read this month (see Warnings), so the platform "
+            "keeps it",
+        )
 
     def test_per_resource_totals_match_each_use_cases_share(self):
-        rep = build_report(self.rows(), Rules(), "2026-11")
+        usage = {
+            "srch-shared": {
+                "signal": "queries per index",
+                "units": {"acc-docs": 3, "uc2-docs": 1},
+            }
+        }
+        rep = build_report(self.rows(), Rules(), "2026-11", usage)
         totals = {}
         for r in rep["sharedChargeback"]["resources"]:
             for a in r["allocations"]:
                 totals[a["workloadid"]] = totals.get(a["workloadid"], 0) + a["amount"]
+        self.assertEqual(totals, {"acc": 7.5, "uc2": 2.5})
         for s in rep["statement"]:
             self.assertAlmostEqual(totals[s["workloadid"]], s["sharedShare"], places=2)
 
@@ -457,13 +523,16 @@ class MeasuredUsage(unittest.TestCase):
             for r in rep["sharedChargeback"]["resources"]
             if r["resource"].startswith("srch")
         )
-        self.assertEqual(search["method"], "rule")  # no usage: proportional 90/10
         self.assertEqual(
-            {a["workloadid"]: a["amount"] for a in search["allocations"]},
-            {"acc": 45.0, "uc2": 5.0},
+            (
+                search["method"],
+                search["allocations"],
+                search["keptByPlatform"],
+            ),  # no usage: nobody pays
+            ("kept by the platform", [], 50.0),
         )
         s = {x["workloadid"]: x["sharedShare"] for x in rep["statement"]}
-        self.assertEqual(s, {"acc": 95.0, "uc2": 55.0})  # sums of per-resource charges
+        self.assertEqual(s, {"acc": 50.0, "uc2": 50.0})  # sums of per-resource charges
         self.assertEqual(
             (
                 rep["sharedChargeback"]["measuredCost"],
@@ -473,7 +542,7 @@ class MeasuredUsage(unittest.TestCase):
         )
         self.assertTrue(rep["reconciles"])
 
-    def test_unmatched_usage_falls_back_to_the_rule(self):
+    def test_unmatched_usage_awaits_mapping(self):
         usage = {
             "cosmos-azeu-aip-shd-aif-dev": {
                 "signal": "s",
@@ -486,13 +555,22 @@ class MeasuredUsage(unittest.TestCase):
             for r in rep["sharedChargeback"]["resources"]
             if r["resource"].startswith("cosmos")
         )
-        # 50 measured to ACC; the unmatched 50 split 90/10 by the rule
+        # 50 measured to ACC; the unmatched 50 awaits mapping and is charged to no one (it has its own sheet)
         self.assertEqual(
-            {a["workloadid"]: a["amount"] for a in cosmos["allocations"]},
-            {"acc": 95.0, "uc2": 5.0},
+            {a["workloadid"]: a["amount"] for a in cosmos["allocations"]}, {"acc": 50.0}
         )
-        self.assertEqual(rep["sharedChargeback"]["measuredCost"], 50.0)
-        self.assertTrue(any("matches no use case" in w for w in rep["warnings"]))
+        self.assertEqual(
+            (cosmos["cost"], rep["sharedChargeback"]["measuredCost"]), (50.0, 50.0)
+        )
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertEqual(
+            (waiting["resource"], waiting["amount"], waiting["items"]),
+            ("cosmos-azeu-aip-shd-aif-dev", 50.0, [{"item": "misc", "percent": 50.0}]),
+        )
+        self.assertIn(
+            "not named per the standard or mapped in rules.json", waiting["reason"]
+        )
+        self.assertTrue(rep["reconciles"])
 
     def test_usage_for_a_use_case_without_direct_cost_still_charges_it(self):
         usage = {
@@ -516,7 +594,10 @@ class PocRules(unittest.TestCase):
 
         self.rules = Rules.load(Settings.rules_path)
 
-    def test_test_use_case_project_and_prefix_are_mapped(self):
+    def test_an_unregistered_project_and_prefix_await_mapping(self):
+        """tst's mappings were removed from rules.json (it isn't a registered use case): its Foundry project and its
+        Cosmos DB container now await mapping, charged to no one."""
+
         def foundry(cost, project):
             return row(
                 cost,
@@ -572,10 +653,8 @@ class PocRules(unittest.TestCase):
         }
         rep = build_report(rows, self.rules, "2026-11", usage)
         s = {x["workloadid"]: x for x in rep["statement"]}
-        self.assertEqual(
-            (s["acc"]["fromFoundryProject"], s["tst"]["fromFoundryProject"]),
-            (30.0, 20.0),
-        )  # uppercase names match
+        self.assertEqual(s["acc"]["fromFoundryProject"], 30.0)  # uppercase names match
+        self.assertNotIn("tst", s)
         c = next(
             r
             for r in rep["sharedChargeback"]["resources"]
@@ -583,18 +662,25 @@ class PocRules(unittest.TestCase):
         )
         self.assertEqual(c["method"], "measured")
         self.assertEqual(
-            {a["workloadid"]: a["amount"] for a in c["allocations"]},
-            {"acc": 80.0, "tst": 20.0},
+            {a["workloadid"]: a["amount"] for a in c["allocations"]}, {"acc": 80.0}
         )
         self.assertEqual(
             {a["agentid"]: a["amount"] for a in c["agentAllocations"]},
             {"trc": 50.0, "cae": 30.0},
         )
+        waiting = {w["resource"]: w for w in rep["awaitingMapping"]["resources"]}
+        self.assertEqual(
+            waiting["cosmos-azeu-aip-shd-aif-dev"]["items"],
+            [{"item": "tst-telemetry", "percent": 20.0}],
+        )
+        self.assertEqual(
+            rep["totals"]["awaitingMapping"], 40.0
+        )  # 20 of Foundry + 20 of Cosmos DB
         self.assertTrue(rep["reconciles"])
 
     def test_real_container_names_in_the_shared_account(self):
         """Names as they exist in DEV: database aip-acc (acc-cae, acc-trc) and Foundry's enterprise_memory, whose
-        containers are named after Foundry project IDs. Unmapped project containers fall back to the rule, with a warning."""
+        containers are named after Foundry project IDs. Unmapped project containers await mapping, charged to no one."""
         acc = row(
             60,
             workloadid="acc",
@@ -650,34 +736,25 @@ class PocRules(unittest.TestCase):
             (agents["cae"], agents["trc"]), (40.0, 20.0)
         )  # measured, per agent
         alloc = {a["workloadid"]: a["amount"] for a in c["allocations"]}
-        self.assertAlmostEqual(alloc["acc"] + alloc["tst"], 100.0)  # everything charged
-        self.assertAlmostEqual(
-            alloc["acc"], 60 + 40 * 0.6
-        )  # 40% unmapped, split 60/40 by rule
-        self.assertTrue(
-            any(
-                "40.0% of measured usage matches no use case" in w
-                for w in rep["warnings"]
-            )
+        self.assertEqual(alloc, {"acc": 60.0})  # tst has resources but no usage here
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertEqual(waiting["amount"], 40.0)  # 40% unmapped: charged to no one
+        self.assertEqual(
+            waiting["items"],
+            [  # largest first, in full
+                {
+                    "item": "3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store",
+                    "percent": 30.0,
+                },
+                {
+                    "item": "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1",
+                    "percent": 10.0,
+                },
+            ],
         )
-        note = next(w for w in rep["warnings"] if "matches no use case" in w)
-        self.assertIn(
-            "Unmatched: 3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store (30.0%), "
-            "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1 (10.0%).",
-            note,
-        )  # largest first, in full
         self.assertTrue(rep["reconciles"])
 
-    def test_unmatched_names_are_capped_and_listed_when_nothing_matches(self):
-        from chargeback.engine import _unmatched_names
-
-        many = {f"container-{i}": 10 - i for i in range(8)}  # 8 names, total 52
-        text = _unmatched_names(many, 52)
-        self.assertTrue(
-            text.startswith(" Unmatched: container-0 (19.2%), container-1 (17.3%)")
-        )
-        self.assertTrue(text.endswith(", and 3 more."))
-        self.assertEqual(text.count("("), 5)  # five shown
+    def test_awaiting_items_are_capped_and_listed_largest_first(self):
         acc = row(60, workloadid="acc", costcenter="CC-ACC", service="app-runtime")
         cosmos = CostRow(
             "2026-11",
@@ -699,19 +776,32 @@ class PocRules(unittest.TestCase):
                 chargebackmodel="shared-consumption",
             ),
         )
+        many = {
+            f"container-{i}": 10 - i for i in range(8)
+        }  # 8 names, total 52, none matches
         rep = build_report(
             [acc, cosmos],
             self.rules,
             "2026-11",
-            {
-                "cosmos-azeu-aip-shd-aif-dev": {
-                    "signal": "request units",
-                    "units": {"enterprise-x": 3, "y": 1},
-                }
-            },
+            {"cosmos-azeu-aip-shd-aif-dev": {"signal": "request units", "units": many}},
         )
-        note = next(w for w in rep["warnings"] if "none matches a use case" in w)
-        self.assertIn("Unmatched: enterprise-x (75.0%), y (25.0%).", note)
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertEqual(
+            [i["item"] for i in waiting["items"]],
+            [
+                "container-0",
+                "container-1",
+                "container-2",
+                "container-3",
+                "container-4",
+                "and 3 more",
+            ],
+        )
+        self.assertEqual(
+            (waiting["items"][0]["percent"], waiting["items"][-1]["percent"]),
+            (19.2, 23.1),
+        )  # 10/52, 12/52
+        self.assertEqual(waiting["amount"], 100.0)
 
     def test_mapping_a_foundry_project_id_removes_the_fallback(self):
         import copy

@@ -86,18 +86,24 @@ def settings(**kw):
     return mailer.MailSettings(**base)
 
 
-def result(warnings=None, partial=False, reconciles=True):
+def result(
+    warnings=None, partial=False, reconciles=True, attention=None, statement=None
+):
     report = {
         "totals": {
             "total": 1230.0,
             "chargedToUseCases": 1200.0,
             "sharedPool": 100.0,
             "platformBaseline": 20.0,
+            "keptByPlatform": 0.0,
+            "awaitingMapping": 0.0,
             "unattributed": 10.0,
         },
         "reconciles": reconciles,
         "warnings": warnings or [],
         "currency": "GBP",
+        "attention": attention or [],
+        "statement": statement or [],
     }
     return SimpleNamespace(
         report=report,
@@ -276,7 +282,7 @@ class Message(unittest.TestCase):
         )
         self.assertIsNone(msg["Cc"])
         self.assertIsNone(msg["Reply-To"])
-        self.assertIn("Total cost: 1,230.00 GBP", self.body(msg))
+        self.assertIn("Total cost              1,230.00 GBP", self.body(msg))
         self.assertIn(mailer.DEFAULT_FOOTER, self.body(msg))
         att = next(msg.iter_attachments())
         self.assertEqual(
@@ -311,27 +317,89 @@ class Message(unittest.TestCase):
             ("c@infineum.com", "d@infineum.com", "finops@infineum.com"),
         )
         text = self.body(msg)
-        self.assertTrue(text.startswith("Monthly figures below."))
-        self.assertIn("Questions: finops@infineum.com", text)
+        self.assertTrue(
+            text.startswith(
+                "Dear all,\n\nPlease find below the latest AI Platform cost summary. The full "
+                "workbook, with every detail, is attached."
+            )
+        )
+        self.assertIn(
+            "November 2026 (month to date): the figures match the Azure bill.", text
+        )
+        self.assertLess(
+            text.index("Please find below"), text.index("Monthly figures below.")
+        )  # then the intro
+        self.assertLess(
+            text.index("Thanks and Regards,\nDT AI Platform Team"),
+            text.index("Questions: finops@infineum.com"),
+        )
         self.assertNotIn(mailer.DEFAULT_FOOTER, text)
+        html = self.body(msg, "html")
+        self.assertIn("<p>Dear all,</p>", html)
+        self.assertIn(
+            "<p style='margin-top:18px'>Thanks and Regards,<br>DT AI Platform Team</p>",
+            html,
+        )
 
-    def test_notes_limit_and_zero(self):
-        warnings = [f"note {i}" for i in range(12)]
+    def test_greeting_and_sign_off_from_the_app_settings(self):
+        s = mailer.MailSettings.from_env(
+            {
+                "REPORT_GREETING": "Dear colleagues,",
+                "REPORT_SIGN_OFF": "Thanks and Regards,\\nDT AI Platform Team",
+            }
+        )
+        self.assertEqual(
+            (s.greeting, s.sign_off),
+            ("Dear colleagues,", "Thanks and Regards,\nDT AI Platform Team"),
+        )
+        d = mailer.MailSettings.from_env({})
+        self.assertEqual(
+            (d.greeting, d.sign_off), (mailer.DEFAULT_GREETING, mailer.DEFAULT_SIGN_OFF)
+        )
+
+    def test_greeting_and_sign_off_are_settings(self):
+        msg = mailer.build_message(
+            result(),
+            settings(greeting="Dear Alex,", sign_off="Kind regards,\nFinOps"),
+            ["a@infineum.com"],
+        )
+        text = self.body(msg)
+        self.assertTrue(text.startswith("Dear Alex,"))
+        self.assertIn("Kind regards,\nFinOps", text)
         text = self.body(
             mailer.build_message(
-                result(warnings=warnings), settings(max_notes=3), ["a@infineum.com"]
+                result(), settings(greeting="", sign_off=""), ["a@infineum.com"]
             )
         )
-        self.assertIn("Notes (12):", text)
-        self.assertIn("and 9 more", text)
-        self.assertNotIn("note 3", text)
+        self.assertTrue(
+            text.startswith("Please find below")
+        )  # both can be switched off
+        self.assertNotIn("Regards", text)
+
+    def test_at_most_three_attention_lines_critical_first_and_never_the_notes(self):
+        attention = [
+            {"severity": "high", "amount": 50.0, "text": "fifty"},
+            {"severity": "critical", "amount": 0.0, "text": "usage unread"},
+            {"severity": "high", "amount": 200.0, "text": "two hundred"},
+            {"severity": "high", "amount": 10.0, "text": "ten"},
+        ]
+        msg = mailer.build_message(
+            result(warnings=["note 0"], attention=attention),
+            settings(),
+            ["a@infineum.com"],
+        )
+        text = self.body(msg)
+        shown = text.split("Points to note:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual(
+            shown, ["- usage unread", "- two hundred", "- fifty"]
+        )  # critical, then the largest amounts
+        self.assertNotIn("note 0", text)  # notes stay in the workbook
         text = self.body(
             mailer.build_message(
-                result(warnings=warnings), settings(max_notes=0), ["a@infineum.com"]
+                result(attention=attention), settings(max_notes=0), ["a@infineum.com"]
             )
         )
-        self.assertIn("Notes: 12, listed in the workbook's Notes sheet.", text)
-        self.assertNotIn("note 0", text)
+        self.assertIn("Points to note:\n- Nothing needs attention this month.", text)
 
     def test_without_attachment_explains_why(self):
         msg = mailer.build_message(
@@ -345,14 +413,68 @@ class Message(unittest.TestCase):
         self.assertIn("not attached (attachments are switched off)", self.body(msg))
 
     def test_html_escapes_text(self):
+        attention = [{"severity": "high", "amount": 1.0, "text": "<script>x</script>"}]
         msg = mailer.build_message(
-            result(warnings=["<script>x</script>"]),
-            settings(intro="<b>hi</b>"),
-            ["a@infineum.com"],
+            result(attention=attention), settings(intro="<b>hi</b>"), ["a@infineum.com"]
         )
         html = self.body(msg, "html")
         self.assertIn("&lt;script&gt;", html)
         self.assertIn("&lt;b&gt;hi&lt;/b&gt;", html)
+        self.assertNotIn("<script>", html)
+
+    def test_the_summary_in_plain_words_each_figure_once(self):
+        r = result(
+            statement=[
+                {
+                    "workloadid": "acc",
+                    "direct": 900.0,
+                    "sharedShare": 250.0,
+                    "total": 1150.0,
+                },
+                {
+                    "workloadid": "finops",
+                    "direct": 40.0,
+                    "sharedShare": 10.0,
+                    "total": 50.0,
+                },
+            ]
+        )
+        r.report["totals"].update(platformBaseline=15.0, keptByPlatform=5.0)
+        self.assertEqual(
+            mailer.kpis(r.report),
+            [
+                ("Total cost", 1230.0),
+                ("Charged to use cases", 1200.0),
+                ("Held by the platform", 20.0),
+                ("Not yet assigned", 10.0),
+            ],
+        )
+        msg = mailer.build_message(r, settings(), ["a@infineum.com"])
+        text, html = self.body(msg), self.body(msg, "html")
+        self.assertIn("November 2026: the figures match the Azure bill.", text)
+        self.assertIn("  ACC", text)
+        self.assertIn("1,150.00 GBP", text)
+        for amount in (
+            "1,230.00 GBP",
+            "1,200.00 GBP",
+            "1,150.00 GBP",
+        ):  # each figure once
+            self.assertEqual(html.count(amount), 1, amount)
+        self.assertIn(">Matches the Azure bill</b>", html)
+        self.assertEqual(
+            (
+                mailer.share_text(3.43, 1580.10),
+                mailer.share_text(899.79, 1580.10),
+                mailer.share_text(0, 1),
+            ),
+            ("<1%", "57%", "0%"),
+        )  # a real amount never shows as 0%
+        msg = mailer.build_message(
+            result(reconciles=False), settings(), ["a@infineum.com"]
+        )
+        self.assertIn("the figures do NOT match the Azure bill", self.body(msg))
+        self.assertIn(">Doesn't match the Azure bill</b>", self.body(msg, "html"))
+        self.assertIn("#C00000", self.body(msg, "html"))
 
 
 class Sending(unittest.TestCase):

@@ -1,7 +1,5 @@
 {
   "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). foundryProjects maps each Foundry project (one per use case, on the shared Foundry resource) to its workloadid. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is. usageMapping maps measured usage keys (Cosmos DB containers, AI Search indexes, source resource IDs) to use cases: the first rule whose text the key contains wins, so specific texts come first.",
-  "sharedCostMethod": "proportional",
-  "fixedPercentages": {},
   "costColumn": "EffectiveCost",
   "mandatoryTags": [
     "platform",
@@ -19,12 +17,10 @@
   "foundryProjectTag": "project",
   "foundryProjects": {
     "proj-azeu-aip-acc-dev": "acc",
-    "proj-azeu-aip-tst-dev": "tst",
     "proj-azeu-aip-shd-dev": "shared"
   },
   "foundryAgentTag": "agent.name",
   "foundryAgents": {},
-  "sharedByDesign": [],
   "usageMapping": [
     {
       "contains": "acc-cae",
@@ -63,10 +59,6 @@
     {
       "contains": "-acc-",
       "workloadid": "acc"
-    },
-    {
-      "contains": "tst-",
-      "workloadid": "tst"
     }
   ],
   "tagStandard": {
@@ -161,23 +153,5 @@
         "sandbox"
       ]
     }
-  },
-  "openDecisions": [
-    {
-      "decision": "Which report shows platform cost that has no environment, such as the Azure DevOps organisation (users, Advanced Security): today it appears in no environment's report.",
-      "owner": "FinOps POC lead"
-    },
-    {
-      "decision": "Cost-centre codes: resources carry 'dna'; the tagging standard requires CC-AIP for the platform (5.1) and each use case's finance code.",
-      "owner": "Project lead, with finance"
-    },
-    {
-      "decision": "Foundry project naming: one project per use case or one per agent.",
-      "owner": "Project lead"
-    },
-    {
-      "decision": "A monthly Cost Management export for settled figures, alongside the daily month-to-date one.",
-      "owner": "Project lead"
-    }
-  ]
+  }
 }

@@ -217,7 +217,7 @@ class UsageCollectionFailure(unittest.TestCase):
         self.assertEqual(
             note,
             "Measured usage not collected (the company proxy's certificate isn't trusted; add it to api/certs); "
-            "shared costs split by the agreed rule.",
+            "the platform keeps the shared costs that need it this month.",
         )
         self.assertTrue(
             any("CERTIFICATE_VERIFY_FAILED" in line for line in logs.output)

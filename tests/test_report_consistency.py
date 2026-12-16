@@ -2,11 +2,7 @@
 percentages come from exact amounts; the labels say what they mean; and the report explains what looked odd."""
 
 import io
-import json
 import random
-import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 from collections import defaultdict
@@ -14,6 +10,7 @@ from pathlib import Path
 
 import _paths  # noqa: F401
 import factories
+import recalc
 from chargeback.config import Rules
 from chargeback.engine import build_report
 from chargeback.environments import split
@@ -21,7 +18,6 @@ from chargeback.focus import CostRow, to_row
 from report import workbook
 
 RULES = Rules.load(Path(__file__).resolve().parents[1] / "api" / "rules.json")
-RECALC = Path("/mnt/skills/public/xlsx/scripts/recalc.py")
 TAGS = {
     "platform": "aip",
     "owner": "x@infineum.com",
@@ -129,7 +125,18 @@ class EverySheetAddsUpToTheSummary(unittest.TestCase):
         def cents(x):
             return round(x * 100)
 
-        self.assertEqual(cents(sum(r["cost"] for r in sc)), cents(t["sharedPool"]))
+        # Shared chargeback holds what's charged and what the platform keeps; Awaiting mapping has its own sheet.
+        self.assertEqual(
+            cents(sum(r["cost"] for r in sc)),
+            cents(t["sharedPool"] - t["awaitingMapping"]),
+        )
+        self.assertEqual(
+            cents(sum(r["keptByPlatform"] for r in sc)), cents(t["keptByPlatform"])
+        )
+        self.assertEqual(
+            cents(sum(a["amount"] for a in rep["awaitingMapping"]["resources"])),
+            cents(t["awaitingMapping"]),
+        )
         for w in rep["sharedChargeback"]["useCases"]:
             column = sum(
                 a["amount"]
@@ -141,11 +148,7 @@ class EverySheetAddsUpToTheSummary(unittest.TestCase):
         for r in sc:  # each row adds up too
             self.assertEqual(
                 cents(r["cost"]),
-                cents(
-                    sum(a["amount"] for a in r["allocations"])
-                    + r["unallocated"]
-                    + r.get("keptByPlatform", 0.0)
-                ),
+                cents(sum(a["amount"] for a in r["allocations"]) + r["keptByPlatform"]),
                 r["resource"],
             )
         b = rep["breakdowns"]
@@ -193,23 +196,47 @@ class MethodPercentagesComeFromExactAmounts(unittest.TestCase):
     0.39 cost. The parts now come from the exact amounts and add up to 100.0%."""
 
     def test_a_small_log_analytics_cost(self):
+        func = "/subscriptions/s/resourcegroups/rg/providers/microsoft.web/sites/func-platform"  # the platform's own
         rows = [
             row(10, "ca-azeu-aip-acc-cae-agt-dev", workloadid="acc"),
             shared(0.39, "law-x", service="observability"),
+            CostRow(
+                "2026-12",
+                1,
+                "USD",
+                "sub",
+                func,
+                "func-platform",
+                "type",
+                "svc",
+                "rg",
+                "Usage",
+                dict(
+                    TAGS,
+                    environment="dev",
+                    workloadid="platform-shared",
+                    chargebackmodel="platform-baseline",
+                    sharedresource="true",
+                ),
+            ),
         ]
         usage = {
             "law-x": {
                 "signal": "Log Analytics billable data per source resource",
                 "units": {
                     "/subscriptions/s/ca-azeu-aip-acc-cae-agt-dev": 879,
-                    "/r/unknown-thing": 121,
+                    func: 121,
                 },
             }
         }
         law = build_report(rows, RULES, "2026-12", usage)["sharedChargeback"][
             "resources"
         ][0]
-        self.assertEqual(workbook.method_text(law), "measured 87.9%, rule 12.1%")
+        # 0.34 and 0.05 in cents would give 87.2% and 12.8%; the exact amounts give 87.9% and 12.1%
+        self.assertEqual(
+            workbook.method_text(law),
+            "charged by usage 87.9%, kept by the platform 12.1%",
+        )
 
     def test_parts_always_add_up_to_one_hundred(self):
         for r in realistic_report()["sharedChargeback"]["resources"]:
@@ -251,8 +278,10 @@ class PartlyTaggedResourcesAreExplained(unittest.TestCase):
             shared(81.40, "srch-x", day="2026-12-05", service="knowledge-retrieval"),
             row(1, "ca-acc", workloadid="acc"),
         ]
-        warnings = build_report(rows, RULES, "2026-12")["warnings"]
-        note = next((w for w in warnings if w.startswith("srch-x:")), "")
+        findings = build_report(rows, RULES, "2026-12")[
+            "tagFindings"
+        ]  # a tag finding now
+        note = next((w for w in findings if w.startswith("srch-x:")), "")
         self.assertIn("10.39 of its cost (2026-12-01) carries no workloadid tag", note)
         self.assertIn("81.4 is tagged, tagged from 2026-12-05", note)
 
@@ -270,7 +299,8 @@ class PartlyTaggedResourcesAreExplained(unittest.TestCase):
 
 
 class UseCasesChargedOnlyThroughUsageAreCalledOut(unittest.TestCase):
-    """Finding 7: tst was charged 1.71 though no resource carries workloadid tst (rules.json declares it)."""
+    """Finding 7: tst was charged 1.71 though no resource carries workloadid tst. As agreed, tst's mappings are removed
+    from rules.json (it isn't a registered use case), so its usage now awaits mapping and is charged to no one."""
 
     def test_tst(self):
         rows = [
@@ -284,14 +314,12 @@ class UseCasesChargedOnlyThroughUsageAreCalledOut(unittest.TestCase):
             }
         }
         rep = build_report(rows, RULES, "2026-12", usage)
-        self.assertIn("tst", {s["workloadid"] for s in rep["statement"]})
-        self.assertTrue(
-            any(
-                w.startswith(
-                    "Use case 'tst' is charged 15.00 only through measured usage"
-                )
-                for w in rep["warnings"]
-            )
+        self.assertNotIn("tst", {s["workloadid"] for s in rep["statement"]})
+        self.assertEqual(rep["totals"]["awaitingMapping"], 15.0)
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertEqual(
+            (waiting["resource"], waiting["items"][0]["item"]),
+            ("cosmos-x", "aip-tst/tst-telemetry"),
         )
 
 
@@ -337,10 +365,7 @@ class BreakdownSheets(unittest.TestCase):
         self.assertTrue(any(ws.cell(r, 4).value for r in range(4, 30)))
 
 
-@unittest.skipUnless(
-    RECALC.exists() and shutil.which("soffice"),
-    "LibreOffice recalculation not available",
-)
+@unittest.skipUnless(recalc.AVAILABLE, "LibreOffice not installed")
 class TheWorkbookAsExcelShowsIt(unittest.TestCase):
     """The workbook recalculated by LibreOffice, as Excel would: the totals a reader sees match the Summary."""
 
@@ -356,13 +381,8 @@ class TheWorkbookAsExcelShowsIt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "r.xlsx")
             path.write_bytes(workbook.build(rep, "December 2026", True))
-            out = subprocess.run(
-                [sys.executable, str(RECALC), str(path), "60"],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            self.assertEqual(json.loads(out.stdout)["total_errors"], 0)
+            path, errors = recalc.recalculate(path, Path(tmp, "recalculated"))
+            self.assertEqual(errors, [])
             import openpyxl
 
             book = openpyxl.load_workbook(path, data_only=True)

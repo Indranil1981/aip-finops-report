@@ -1,5 +1,10 @@
-# Optional local checks before each commit (uv run pre-commit install). The pipeline runs the
-# same ruff checks, so a commit that skips them still can't merge with a lint error.
+# The code checks: the pipelines' Static Analysis stage runs these hooks over every file
+# (uv run pre-commit run --all-files). Run the same command before pushing, or install them
+# to run on each commit (uv run pre-commit install).
+# ruff runs from the project's environment, so it's the version locked in uv.lock (one ruff
+# for the editor, the hooks and the pipeline). The company proxy certificate is a third-party
+# file and is never changed by the hooks.
+exclude: ^api/certs/.*\.pem$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -9,9 +14,17 @@ repos:
       - id: end-of-file-fixer
       - id: trailing-whitespace
       - id: check-merge-conflict
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.10
+  - repo: local
     hooks:
       - id: ruff
-        args: [--fix]
+        name: ruff check (lint)
+        entry: uv run --no-sync ruff check --fix --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
       - id: ruff-format
+        name: ruff format (formatting)
+        entry: uv run --no-sync ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true

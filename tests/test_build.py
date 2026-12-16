@@ -40,12 +40,24 @@ class Build(unittest.TestCase):
             self.assertIn("run-new", rep["source"]["run"])
             self.assertEqual(rep["source"]["rows"], 20 * len(sample.resources()))
             self.assertTrue(rep["reconciles"])
-            # ACC is the only use case, so it takes the whole shared-consumption pool
+            # ACC pays only what its apps use of the shared platform (the Container Apps environment follows the apps);
+            # the rest has no usage data in this sample, so the platform keeps it
             acc = rep["statement"][0]
-            self.assertEqual((acc["workloadid"], acc["sharePercent"]), ("acc", 100.0))
             e = sample.expected_figures(
                 20
             )  # computed from the generated resources' tags
+            self.assertEqual(
+                (acc["workloadid"], acc["sharedShare"]),
+                ("acc", e["sharedShare"]["acc"]),
+            )
+            self.assertAlmostEqual(
+                acc["sharePercent"],
+                round(100 * e["sharedShare"]["acc"] / e["sharedPool"], 2),
+                places=2,
+            )
+            self.assertAlmostEqual(
+                rep["totals"]["keptByPlatform"], e["keptByPlatform"], places=2
+            )
             # shared pool: the shared-consumption resources, and Foundry usage without a project tag
             self.assertAlmostEqual(
                 rep["totals"]["sharedPool"], e["sharedPool"], places=2
@@ -63,8 +75,8 @@ class Build(unittest.TestCase):
             self.assertAlmostEqual(acc["direct"], e["direct"]["acc"], places=2)
             # gaps in the sample are reported
             self.assertTrue(
-                any("no valid chargebackmodel" in w for w in rep["warnings"])
-            )
+                any("no valid chargebackmodel" in w for w in rep["tagFindings"])
+            )  # a tag finding
             self.assertGreater(rep["totals"]["unattributed"], 0)
 
             idx = json.loads((results / "periods.json").read_text())

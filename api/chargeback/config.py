@@ -25,18 +25,15 @@ PLATFORM_SHARED = "platform-shared"
 SHARED_CONSUMPTION = "shared-consumption"
 PLATFORM_BASELINE = "platform-baseline"
 # Reserved targets for foundryProjects and usageMapping, besides a use case's workloadid:
-SHARED_TARGET = "shared"  # split among use cases by the agreed rule, by design (no "unmatched" warning)
+SHARED_TARGET = "shared"  # used by all, by design, with no record per consumer: kept by the platform
 PLATFORM_TARGET = "platform"  # kept by the platform, not charged to use cases
 
 
 @dataclass
 class Rules:
-    """How shared platform costs are split. Versioned in rules.json, so changes are reviewed in Git."""
+    """How shared platform costs are attributed: by measured usage only. Versioned in rules.json, so changes are reviewed
+    in Git."""
 
-    method: str = "proportional"  # "proportional" (to direct cost) or "fixed"
-    fixed_percentages: dict = field(
-        default_factory=dict
-    )  # workloadid -> percent, used when method == "fixed"
     cost_column: str = (
         "EffectiveCost"  # EffectiveCost (amortised) or BilledCost (actual)
     )
@@ -53,23 +50,15 @@ class Rules:
     # Measured usage: ordered (text, workloadid, agentid) rules; a usage key (container, index, resource ID) containing
     # the text belongs to that use case (and agent). First match wins, so list specific texts first.
     usage_mapping: list = field(default_factory=list)
-    # Shared resources whose cost is split by the agreed rule on purpose (no usage measurement applies to them yet),
-    # by resource name; shown as "shared by design", without a warning.
-    shared_by_design: frozenset = frozenset()
     mandatory_tags: tuple = MANDATORY_TAGS
     tag_standard: dict = field(
         default_factory=dict
     )  # allowed tag values from the tagging standard (rules.json)
-    open_decisions: tuple = ()  # decisions still open: ({"decision", "owner"}, ...)
 
     @classmethod
     def load(cls, path: str | Path) -> Rules:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         rules = cls(
-            method=data.get("sharedCostMethod", "proportional"),
-            fixed_percentages={
-                k.lower(): float(v) for k, v in data.get("fixedPercentages", {}).items()
-            },
             cost_column=data.get("costColumn", "EffectiveCost"),
             foundry_project_tag=data.get("foundryProjectTag", "project").lower(),
             foundry_projects={
@@ -88,19 +77,11 @@ class Rules:
                 for m in data.get("usageMapping", [])
             ],
             mandatory_tags=tuple(data.get("mandatoryTags", MANDATORY_TAGS)),
-            shared_by_design=frozenset(
-                n.lower() for n in data.get("sharedByDesign", [])
-            ),
             tag_standard={
                 k: v
                 for k, v in data.get("tagStandard", {}).items()
                 if not k.startswith("_")
             },
-            open_decisions=tuple(
-                d
-                for d in data.get("openDecisions", [])
-                if isinstance(d, dict) and d.get("decision")
-            ),
         )
         rules.validate()
         return rules
@@ -114,18 +95,10 @@ class Rules:
         return None
 
     def validate(self) -> None:
-        if self.method not in ("proportional", "fixed"):
-            raise ValueError(
-                f"sharedCostMethod must be 'proportional' or 'fixed', not {self.method!r}"
-            )
         if self.cost_column not in ("EffectiveCost", "BilledCost"):
             raise ValueError(
                 f"costColumn must be 'EffectiveCost' or 'BilledCost', not {self.cost_column!r}"
             )
-        if self.method == "fixed":
-            total = sum(self.fixed_percentages.values())
-            if abs(total - 100.0) > 0.001:
-                raise ValueError(f"fixedPercentages must add up to 100, not {total}")
 
 
 def _environment(value: str) -> str:

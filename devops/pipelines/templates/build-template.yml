@@ -8,11 +8,19 @@ parameters:
     type: string
   - name: PYTHON_VERSION
     type: string
+  - name: SECURITY_GATE_ENABLED   # 'true': the package is built only after the security gate passes too
+    type: string
+    default: 'false'
 
 stages:
   - stage: Build
     displayName: Build the code package
-    dependsOn: Test
+    ${{ if eq(parameters.SECURITY_GATE_ENABLED, 'true') }}:
+      dependsOn:
+        - Test
+        - SecurityGating
+    ${{ else }}:
+      dependsOn: Test
     jobs:
       - job: build
         displayName: Build the code package

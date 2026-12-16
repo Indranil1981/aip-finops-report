@@ -19,10 +19,14 @@ from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
+from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.marker import DataPoint
 from openpyxl.chart.series import SeriesLabel
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.properties import CalcProperties
+
+from .mailer import COLOURS, cost_split, share_text
 
 MONEY = "#,##0.00"
 
@@ -60,8 +64,9 @@ class _Style:
         self.alignment = Alignment(
             wrap_text=spec.get("text_wrap") or None,
             vertical=spec.get("valign"),
+            horizontal=spec.get("align"),
             indent=spec.get("indent", 0),
-        )
+        )  # indent needs a side
         self.number_format = spec.get("num_format")
 
     def apply(self, c) -> None:
@@ -79,7 +84,7 @@ class _Chart:
     """A stacked column chart, built when it's inserted (only the options the report uses)."""
 
     def __init__(self):
-        self.series, self.title, self.y_format = [], None, None
+        self.series, self.title, self.y_format, self.legend = [], None, None, {}
 
     def add_series(self, spec: dict) -> None:
         self.series.append(spec)
@@ -94,13 +99,16 @@ class _Chart:
         pass
 
     def set_legend(self, spec: dict) -> None:
-        pass
+        self.legend = spec
 
     def build(self, ws) -> BarChart:
         chart = BarChart()
         chart.type, chart.grouping, chart.overlap = "col", "stacked", 100
         chart.title = self.title
-        chart.legend.position = "b"
+        if self.legend.get("none"):
+            chart.legend = None
+        else:
+            chart.legend.position = "b"
         chart.x_axis.delete = False
         chart.y_axis.delete = False
         if self.y_format:
@@ -113,6 +121,23 @@ class _Chart:
                 )
             )
             chart.series[-1].tx = SeriesLabel(v=s["name"])
+            if s.get("labels"):  # the amount on each bar: small parts stay readable
+                chart.series[-1].dLbls = DataLabelList()
+                chart.series[-1].dLbls.showVal = True
+                chart.series[-1].dLbls.numFmt = self.y_format or "General"
+                for flag in (
+                    "showSerName",
+                    "showCatName",
+                    "showLegendKey",
+                    "showPercent",
+                ):
+                    setattr(chart.series[-1].dLbls, flag, False)
+            for i, colour in enumerate(
+                s.get("colours", [])
+            ):  # one colour per bar, as in the email
+                point = DataPoint(idx=i)
+                point.graphicalProperties.solidFill = colour.lstrip("#")
+                chart.series[-1].dPt.append(point)
         _, r1, c1, r2, c2 = self.series[0]["categories"]
         chart.set_categories(
             Reference(
@@ -267,7 +292,10 @@ class _Formats:
         self.sub = add(font_color="#5B6B7A")
         self.sub_money = add(font_color="#5B6B7A", num_format=MONEY)
         self.warn = add(font_color="#8A1F1F")
-        self.text_indent = add(indent=1)
+        self.text_indent = add(indent=1, align="left")
+        self.text_wrap = add(
+            indent=1, align="left", text_wrap=True, valign="top"
+        )  # long text that wraps, not overflows
 
 
 def _table(
@@ -280,6 +308,7 @@ def _table(
     widths: list,
     total: bool = True,
     indent_cols: set = frozenset(),
+    wrap_cols: set = frozenset(),
 ) -> int:
     """Writes a table with a header, autofilter and an optional SUM total row. Returns the next free row."""
     for c, (h, w) in enumerate(zip(headers, widths)):
@@ -293,7 +322,11 @@ def _table(
                 v,
                 f.money
                 if c in money_cols
-                else (f.text_indent if c in indent_cols else f.text),
+                else f.text_wrap
+                if c in wrap_cols
+                else f.text_indent
+                if c in indent_cols
+                else f.text,
             )
     last = top + len(rows)
     if rows:
@@ -312,36 +345,12 @@ def _table(
     return last + 2
 
 
-NOT_CHECKED = [
-    "Tags on resource groups, and whether they reach the resources: the export carries each resource's own tags only.",
-    "Resources with no cost in the period: they aren't in the export.",
-    "Tags as they are today: the report uses each day's tags, as the export records them.",
-    "Use cases' cost-centre codes against the use-case register: the codes aren't in rules.json.",
-    "Who uses a shared resource where usage isn't measured: that cost is split by the agreed rule (see Policy).",
-    "Costs outside this subscription's Cost Management export.",
-]
-
-
 def method_text(r: dict) -> str:
-    """How a shared resource was split: "rule", or its parts, e.g. "measured 34.6%, shared by design 65.4%"."""
-    cost = r.get("cost") or 0.0
-    if r.get("method") == "measured" and r.get(
-        "methodParts"
-    ):  # from exact amounts, adding up to 100.0
+    """How a shared resource was attributed: its parts when measured, e.g. "charged by usage 63.9%, kept by the platform
+    36.1%" (from exact amounts, adding up to 100.0), otherwise the method: "follows <resource>", "kept by the platform"."""
+    if r.get("method") == "measured" and len(r.get("methodParts") or []) > 1:
         return ", ".join(f"{p['label']} {p['percent']:g}%" for p in r["methodParts"])
-    if r.get("method") != "measured" or not cost or "measuredAmount" not in r:
-        return r.get("method", "rule")
-    parts = [
-        ("measured", r["measuredAmount"]),
-        ("shared by design", r.get("sharedByDesignAmount", 0.0)),
-        ("rule", r.get("ruleAmount", 0.0)),
-    ]
-    shown = [
-        f"{label} {round(100 * amount / cost, 1):g}%"
-        for label, amount in parts
-        if abs(amount) >= 0.005
-    ]
-    return ", ".join(shown) or "measured"
+    return r.get("method", "")
 
 
 def build(rep: dict, period_label: str, partial: bool) -> bytes:
@@ -372,12 +381,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ),
         (
             "Shared cost split",
-            "Measured usage where available; otherwise "
-            + (
-                "fixed percentages"
-                if rep["sharedCostMethod"] == "fixed"
-                else "in proportion to direct cost"
-            ),
+            "By measured usage only. What can't be measured is kept by the platform; usage that "
+            "can't be attributed awaits mapping and is charged to no one",
         ),
     ]
     envs = rep.get("environment")
@@ -435,11 +440,16 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ("Kept by the platform (platform-baseline)", t["platformBaseline"]),
         ("Unattributed (no valid workloadid)", t["unattributed"]),
     ]
-    if t["unallocatedShared"]:
-        other.append(("Shared cost not allocated", t["unallocatedShared"]))
     if t.get("keptByPlatform"):
         other.append(
-            ("Kept by the platform (measured platform usage)", t["keptByPlatform"])
+            (
+                "Kept by the platform (shared, usage per consumer not recorded)",
+                t["keptByPlatform"],
+            )
+        )
+    if t.get("awaitingMapping"):
+        other.append(
+            ("Awaiting mapping (see the Awaiting mapping sheet)", t["awaitingMapping"])
         )
     for name, value in other:
         ws.write(r, 0, name, f.sub)
@@ -517,7 +527,7 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ws.write_number(10, 1, 0, f.money)
     ws.write(11, 0, "Shared pool (shared-consumption)", f.text)
     ws.write_number(11, 1, t["sharedPool"], f.money)
-    ws.write(13, 0, "Shared cost allocated by measured usage", f.text)
+    ws.write(13, 0, "Shared cost charged to use cases by usage", f.text)
     ws.write_number(
         13,
         1,
@@ -654,22 +664,20 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             )
 
     # ---------------------------------------------------------------- shared chargeback (per shared resource)
-    sc = rep.get("sharedChargeback") or {
-        "useCases": [],
-        "resources": [],
-        "method": rep.get("sharedCostMethod"),
-    }
+    sc = rep.get("sharedChargeback") or {"useCases": [], "resources": []}
     s = wb.add_worksheet("Shared chargeback")
     s.write(0, 0, f"Shared chargeback: {period_label}", f.title)
-    how = (
-        "by fixed percentages"
-        if sc.get("method") == "fixed"
-        else "in proportion to each use case's direct cost"
-    )
     s.write(
         1,
         0,
-        f"Measured usage allocates {sc.get('measuredPercent', 0.0)}% of the shared cost; the rest is split {how}.",
+        f"Charged to use cases by measured usage: {sc.get('measuredPercent', 0.0)}% of the shared cost. Kept by "
+        f"the platform: {sc.get('keptTotal', 0.0):,.2f}, each reason in the Basis column."
+        + (
+            f" A further {sc.get('awaitingTotal', 0.0):,.2f} awaits mapping and isn't charged: see Awaiting "
+            "mapping."
+            if sc.get("awaitingTotal")
+            else ""
+        ),
         f.subtitle,
     )
     s.write(
@@ -681,10 +689,10 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
     ucs = sc["useCases"]
     kept = any(r.get("keptByPlatform") for r in sc["resources"])
     headers = (
-        ["Resource", "Service", "Method", "Signal", "Shared cost"]
+        ["Resource", "Service", "Method", "Basis", "Shared cost"]
         + [f"Charged to {u}" for u in ucs]
         + (["Kept by the platform"] if kept else [])
-        + ["Not allocated", "Agent split (measured)"]
+        + ["Agent split (measured)"]
     )
     rows = []
     for r in sc["resources"]:
@@ -692,19 +700,16 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         agents = ", ".join(
             f"{a['agentid']} {a['amount']:,.2f}" for a in r.get("agentAllocations", [])
         )
+        basis = r.get("signal", "")
+        if r.get("keptReason") and r["keptReason"] != basis:
+            basis = f"{basis}. Kept: {r['keptReason'].removeprefix('kept by the platform: ')}"
         rows.append(
-            [
-                r["resource"],
-                r["service"],
-                method_text(r),
-                r.get("signal", ""),
-                r["cost"],
-            ]
+            [r["resource"], r["service"], method_text(r), basis, r["cost"]]
             + [amounts.get(u, 0.0) for u in ucs]
             + ([r.get("keptByPlatform", 0.0)] if kept else [])
-            + [r["unallocated"], agents]
+            + [agents]
         )
-    money = set(range(4, 4 + 1 + len(ucs) + (1 if kept else 0) + 1))
+    money = set(range(4, 4 + 1 + len(ucs) + (1 if kept else 0)))
     _table(
         s,
         f,
@@ -712,10 +717,54 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         headers,
         rows,
         money,
-        [34, 20, 30, 46, 14] + [16] * (len(ucs) + (1 if kept else 0)) + [14, 32],
+        [34, 20, 30, 60, 14] + [16] * (len(ucs) + (1 if kept else 0)) + [32],
         indent_cols={len(headers) - 1},
     )
     s.freeze_panes(4, 1)
+
+    # ---------------------------------------------------------------- awaiting mapping (its own sheet)
+    aw = rep.get("awaitingMapping") or {"total": 0.0, "resources": []}
+    s = wb.add_worksheet("Awaiting mapping")
+    s.write(0, 0, f"Awaiting mapping: {period_label}", f.title)
+    s.write(
+        1,
+        0,
+        "Usage that exists but can't be attributed to a use case yet, because its names don't follow the tagging "
+        "standard (section 5.2) or aren't mapped in rules.json. It's charged to no one until it is.",
+        f.subtitle,
+    )
+    if aw["resources"]:
+        rows = [
+            [
+                x["resource"],
+                x["service"],
+                x["amount"],
+                "; ".join(f"{i['item']} {i['percent']:g}%" for i in x["items"]),
+                x["reason"][:1].upper() + x["reason"][1:],
+                x["fix"],
+            ]
+            for x in aw["resources"]
+        ]
+        _table(
+            s,
+            f,
+            3,
+            [
+                "Resource",
+                "Service",
+                "Amount",
+                "Usage items (share of the resource's usage)",
+                "Reason",
+                "Fix",
+            ],
+            rows,
+            {2},
+            [34, 20, 14, 44, 44, 54],
+            wrap_cols={3, 4, 5},
+        )
+        s.freeze_panes(4, 1)
+    else:
+        s.write(3, 0, "Nothing awaits mapping this month.", f.text)
 
     # ---------------------------------------------------------------- tag compliance
     c = rep["compliance"]
@@ -736,7 +785,7 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ]
         for x in c["resources"]
     ]
-    _table(
+    nxt = _table(
         s,
         f,
         6,
@@ -745,70 +794,68 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         {3},
         [40, 28, 60, 16],
     )
+    version = rep.get("tagStandardVersion", "")
+    s.write(
+        nxt, 0, f"Findings against the tagging standard {version}".rstrip(), f.label
+    )
+    for i, line in enumerate(
+        rep.get("tagFindings") or ["None: the tags follow the standard."], start=nxt + 1
+    ):
+        s.write(i, 0, line, f.warn if rep.get("tagFindings") else f.text)
 
-    # ---------------------------------------------------------------- notes
+    # ---------------------------------------------------------------- notes: where the cost went (a table and a chart),
+    # then only the lines that need reading. Definitions and what the report doesn't check are in the README.
     s = wb.add_worksheet("Notes")
-    s.set_column(0, 0, 34)
-    s.set_column(1, 1, 100)
     s.write(0, 0, "Notes", f.title)
     src = rep.get("source", {})
-    notes = [
-        (
-            "Data source",
-            f"Cost Management export (FOCUS), run folder {src.get('run', '')}",
-        ),
-        ("Cost rows used", str(src.get("rows", ""))),
-        (
-            "Direct cost",
-            "Cost of resources tagged with the use case's workloadid, plus model usage on the shared Foundry "
-            "resource carrying the use case's project tag.",
-        ),
-        (
-            "Shared pool",
-            "Cost of platform-shared resources tagged chargebackmodel = shared-consumption, shared out to use cases.",
-        ),
-        (
-            "Platform baseline",
-            "Cost of platform-shared resources tagged chargebackmodel = platform-baseline, kept by the platform.",
-        ),
-        (
-            "Unattributed",
-            "Cost of resources without a valid workloadid tag (see Tag compliance).",
-        ),
-        (
-            "Foundry attribution",
-            "Foundry tags model usage with project (and agent.name for agent requests, from November "
-            "2026) for models sold by Azure, including Azure OpenAI. The project tag is a preview "
-            "feature; partner models aren't attributed to projects and stay in the shared pool.",
-        ),
-        ("Tagging standard", "AI Platform Resource Tagging Standard v1.0 (wiki 8.1)."),
-        (
-            "Rounding",
-            "Amounts are rounded to the cent. Every total is the sum of the amounts shown, and each amount is "
-            "within a cent of its exact value (largest-remainder rounding).",
-        ),
-    ]
-    for i, (k, v) in enumerate(notes, start=2):
-        s.write(i, 0, k, f.label)
-        s.write(i, 1, v, f.text)
-    row = len(notes) + 3
-    version = rep.get("tagStandardVersion", "")
-    decisions = [
-        f"{d['decision']} Owner: {d['owner']}." if d.get("owner") else d["decision"]
-        for d in rep.get("openDecisions", [])
-    ]
-    sections = [
+    s.write(2, 0, "Data source", f.label)
+    s.write(
+        2, 1, f"Cost Management export (FOCUS), run folder {src.get('run', '')}", f.text
+    )
+    s.write(3, 0, "Cost rows used", f.label)
+    s.write(3, 1, str(src.get("rows", "")), f.text)
+    s.write(5, 0, "Where the cost went", f.label)
+    where = {
+        "Charged to use cases": "Summary; By service; Shared chargeback",
+        "Kept by the platform": "Shared platform; Shared chargeback (each reason)",
+        "Awaiting mapping": "Awaiting mapping",
+        "Unattributed": "Tag compliance",
+    }
+    split = cost_split(rep)
+    whole = t["total"] or 0.0
+    nxt = _table(
+        s,
+        f,
+        6,
+        ["Category", "Amount", "Share of total cost", "Where to look"],
+        [
+            [label, amount, share_text(amount, whole), where.get(label, "")]
+            for label, amount in split
+        ],
+        {1},
+        [34, 16, 14, 46],
+        indent_cols={2, 3},
+    )
+    if split:
+        chart = wb.add_chart({"type": "column", "subtype": "stacked"})
+        chart.add_series(
+            {
+                "name": "Amount",
+                "categories": ["Notes", 7, 0, 6 + len(split), 0],
+                "values": ["Notes", 7, 1, 6 + len(split), 1],
+                "colours": [COLOURS.get(label, "#BFBFBF") for label, _ in split],
+                "labels": True,
+            }
+        )
+        chart.set_title({"name": "Where the cost went"})
+        chart.set_y_axis({"num_format": MONEY})
+        chart.set_legend({"none": True})
+        s.insert_chart(5, 5, chart, {})
+    row = max(nxt, 20)  # below the chart, never under it
+    for title, lines, fmt in (
         ("Warnings", rep["warnings"], f.warn),
-        (
-            f"Tag findings (tagging standard {version})".replace(" ()", ""),
-            rep.get("tagFindings", []),
-            f.warn,
-        ),
         ("Policy", rep.get("policy", []), f.text),
-        ("Open decisions", decisions, f.text),
-        ("Not checked by this report", NOT_CHECKED, f.text),
-    ]
-    for title, lines, fmt in sections:
+    ):
         s.write(row, 0, title, f.label)
         for i, line in enumerate(lines or ["None"], start=row):
             s.write(i, 1, line, fmt if lines else f.text)

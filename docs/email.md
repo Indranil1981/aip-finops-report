@@ -52,9 +52,11 @@ restarts it). Every value is checked before a report is built: a wrong value sto
 | `REPORT_REPLY_TO` (none) | Where replies go; must be in the allowed domains |
 | `REPORT_SUBJECT_PREFIX` (AI Platform chargeback) | Used by the default subject |
 | `REPORT_SUBJECT_TEMPLATE` (`{prefix}: {period_label}{month_to_date}`) | The whole subject. Placeholders: `{prefix}`, `{period}` (2026-11), `{period_label}` (November 2026), `{month_to_date}` (" (month to date)" or nothing), `{total}`, `{currency}` |
-| `REPORT_INTRO` (none) | A sentence or two before the summary |
+| `REPORT_GREETING` (`Dear all,`) | The first line of the email; empty for none |
+| `REPORT_INTRO` (none) | A sentence or two after the opening line, before the dashboard |
+| `REPORT_SIGN_OFF` (`Thanks and Regards,\nDT AI Platform Team`) | The closing lines; `\n` starts a new line; empty for none |
 | `REPORT_FOOTER` (an automatic-email line) | The closing line; set it to a contact address, for example |
-| `REPORT_MAX_NOTES` (10) | How many notes the email lists, 0 to 100; the rest stay in the workbook's Notes sheet |
+| `REPORT_MAX_NOTES` (10) | A cap on the email's Attention lines, 0 to 100 (0: none); the email never shows more than three. Everything else is in the workbook |
 | `REPORT_ATTACH_WORKBOOK` (true) | `false` sends the summary without the workbook |
 | `REPORT_MAX_ATTACHMENT_MB` (10) | Above this size the workbook isn't attached, and the email says so |
 | `REPORT_SEND_WHEN_NOT_RECONCILED` (true) | `false` holds back a report that doesn't reconcile with the bill: nothing is sent, and the run fails so the alert fires |

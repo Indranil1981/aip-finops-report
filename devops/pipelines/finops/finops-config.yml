@@ -2,8 +2,14 @@ variables:
   # Python version used to test and package the code. Must match the Function Apps' runtime (3.11).
   PYTHON_VERSION: '3.11'
 
+  # Security gate in the release pipeline: a High or Critical CVE (and the other alerts the policy in
+  # scripts/security-gating.ps1 blocks) stops the run before the package is built. Switched off until
+  # SP-AZ-AIP-FINOPS-DEV has "Advanced Security: View alerts" on the repository (docs/pipeline.md); then
+  # set to 'true' through a pull request. Pull requests and the weekly run on main always run it (test-finops.yml).
+  SECURITY_GATE_ENABLED: 'false'
 
-  ### DEV environment (deploy-finops-dev.yml: runs on each merge into main)
+
+  ### DEV environment (Release to DEV: on each merge into main, after the DEV environment's approval)
 
   # Self-hosted agent pool of virtual machines used by the build and release stages (the tests run on ubuntu-latest).
   # The Function App is network-restricted (public network access disabled): this pool has private network access
@@ -23,40 +29,45 @@ variables:
   DEV_DEPLOYMENT_ENVIRONMENT: DEV
 
 
-  ### QA environment (deploy-finops-qa.yml: started manually, from main; approval: Alex)
-  # TODO: the TODO- values below, from Infra, once the QA resources exist. Until then a QA run stops at once,
-  # naming the pool it can't find: nothing can be released to a wrong resource.
+  ### QA environment (Release to QA: after DEV, from main only, after the QA environment's approval)
+  # Names from Infra (Cristian): the DEV names, with QA for DEV.
+  # Switched off until the QA resources exist and the QA environment has its checks (docs/pipeline.md); then set to
+  # 'true' through a pull request. While 'false', the pipeline doesn't contain the QA stage at all, so a resource
+  # that doesn't exist yet can't stop the DEV release.
+  QA_RELEASE_ENABLED: 'false'
 
   # Self-hosted agent pool with private network access to the QA Function App (see DEV)
-  QA_ACA_POOL: TODO-QA-POOL
+  QA_ACA_POOL: POOL-AIP-QA
 
-  # Resource Group related variables
-  QA_RESOURCE_GROUP: TODO-QA-RESOURCE-GROUP
+  # Resource Group of the FinOps report in QA
+  QA_RESOURCE_GROUP: RG-AZEU-AIP-FINOPS-QA
 
-  # service principal used from the devops pipeline (see DEV)
-  QA_ADO_SERVICE_CONNECTION: TODO-QA-SERVICE-CONNECTION
+  # Service connection used to publish the code in QA (see DEV)
+  QA_ADO_SERVICE_CONNECTION: SP-AZ-AIP-FINOPS-QA
 
   # Function App of the FinOps report in QA
-  QA_FUNCTION_APP_NAME: TODO-QA-FUNCTION-APP
+  QA_FUNCTION_APP_NAME: func-azeu-aip-finops-qa
 
   # the devops deployment environment to use (holds the approval check: Alex)
   QA_DEPLOYMENT_ENVIRONMENT: QA
 
 
-  ### PROD environment (deploy-finops-prod.yml: started manually, from main; approval: Alex)
-  # TODO: the TODO- values below, from Infra, once the PROD resources exist (as for QA).
+  ### PROD environment (Release to PROD: after QA, from main only, after the PROD environment's approval)
+  # Names from Infra (Cristian): the DEV names, with PROD for DEV.
+  # Switched off as QA is (above). PROD also needs QA switched on: it always follows the QA release.
+  PROD_RELEASE_ENABLED: 'false'
 
   # Self-hosted agent pool with private network access to the PROD Function App (see DEV)
-  PROD_ACA_POOL: TODO-PROD-POOL
+  PROD_ACA_POOL: POOL-AIP-PROD
 
-  # Resource Group related variables
-  PROD_RESOURCE_GROUP: TODO-PROD-RESOURCE-GROUP
+  # Resource Group of the FinOps report in PROD
+  PROD_RESOURCE_GROUP: RG-AZEU-AIP-FINOPS-PROD
 
-  # service principal used from the devops pipeline (see DEV)
-  PROD_ADO_SERVICE_CONNECTION: TODO-PROD-SERVICE-CONNECTION
+  # Service connection used to publish the code in PROD (see DEV)
+  PROD_ADO_SERVICE_CONNECTION: SP-AZ-AIP-FINOPS-PROD
 
   # Function App of the FinOps report in PROD
-  PROD_FUNCTION_APP_NAME: TODO-PROD-FUNCTION-APP
+  PROD_FUNCTION_APP_NAME: func-azeu-aip-finops-prod
 
   # the devops deployment environment to use (holds the approval check: Alex, plus branch control: main only)
   PROD_DEPLOYMENT_ENVIRONMENT: PROD

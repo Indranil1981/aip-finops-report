@@ -47,6 +47,33 @@ def with_discovered(settings: Settings, rows) -> Settings:
     return replace(settings, **changes) if changes else settings
 
 
+def _service_attention(notes: list, env_summary: dict | None) -> list:
+    """Attention items only the service sees: usage that couldn't be read (one line, however many sources), and cost with
+    no environment when it's a noticeable part of the export."""
+    out = []
+    unread = [n for n in notes if " not collected" in n or " not read" in n]
+    if unread:
+        out.append(
+            {
+                "severity": "critical",
+                "amount": 0.0,
+                "text": "Some usage couldn't be measured this month, so the platform holds that cost for now.",
+            }
+        )
+    if env_summary and env_summary.get("exportTotal"):
+        amount, whole = env_summary["noEnvironment"], env_summary["exportTotal"]
+        if amount >= 0.02 * abs(whole):
+            out.append(
+                {
+                    "severity": "high",
+                    "amount": amount,
+                    "text": f"{amount:,.2f} ({100 * amount / whole:.0f}% of the subscription's cost) has no environment, "
+                    "so it isn't charged to anyone.",
+                }
+            )
+    return out
+
+
 def _environment_findings(env: str, summary: dict, rules) -> list:
     """Environment call-outs against the tagging standard: environment values the standard doesn't list (this report's
     and the ones left out), and resources with no environment whose parent or resource group points to this one.
@@ -131,15 +158,14 @@ def generate(
     if usage is None and usage_collector is not None:
         try:
             usage, notes = usage_collector(with_discovered(settings, rows), period)
-        except (
-            Exception
-        ) as exc:  # the report still runs, with the agreed rule; details go to the log
+        except Exception as exc:  # the report still runs; the platform keeps what needs usage; details go to the log
             from chargeback.usage import short_reason
 
             usage, notes = (
                 {},
                 [
-                    f"Measured usage not collected ({short_reason(exc)}); shared costs split by the agreed rule."
+                    f"Measured usage not collected ({short_reason(exc)}); the platform keeps the shared costs "
+                    "that need it this month."
                 ],
             )
             import logging
@@ -154,6 +180,7 @@ def generate(
     rep["warnings"].extend(env_notes + notes)
     rep["tagFindings"] = env_findings + rep.get("tagFindings", [])
     rep["policy"] = env_policy + rep.get("policy", [])
+    rep["attention"] = rep.get("attention", []) + _service_attention(notes, env_summary)
     rep["environment"] = env_summary
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
     partial = periods.is_partial(period, today)

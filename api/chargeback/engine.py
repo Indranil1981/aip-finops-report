@@ -9,7 +9,8 @@ Classification follows the AI Platform Resource Tagging Standard v1.0:
   (one Foundry project per use case on a shared Foundry resource; the project tag is a Foundry preview feature)
 - no valid workloadid                                      -> unattributed (shown on the tag compliance view)
 
-The statement always reconciles: use cases + platform baseline + unattributed + unallocated shared = total.
+The statement always reconciles: use cases + platform baseline + kept by the platform + awaiting mapping + unattributed
+= total. Shared cost is charged by measured usage only; there's no rule.
 """
 
 from __future__ import annotations
@@ -34,6 +35,51 @@ NO_AGENT = "(not agent-specific)"  # a use case's resources without an agentid t
 NO_AGENTS = "(no agents)"  # a use case none of whose resources carries an agentid tag
 NO_WORKLOAD = "(no workloadid)"
 FOUNDRY_TYPE = "microsoft.cognitiveservices/accounts"
+APP_TYPE = "microsoft.app/containerapps"
+APP_ENVIRONMENT_TYPES = ("microsoft.app/managedenvironments",)
+ENDPOINT_TYPE = "microsoft.network/privateendpoints"
+LOAD_BALANCER_TYPE = "microsoft.network/loadbalancers"
+SUBRESOURCES = (
+    "blob",
+    "dfs",
+    "file",
+    "queue",
+    "table",
+    "web",
+    "vault",
+    "sql",
+    "registry",
+    "account",
+    "searchservice",
+)
+# Why a shared resource with no per-consumer usage is kept by the platform, by resource type.
+KEPT_REASONS = {
+    APP_TYPE: "a shared app (for example the MCP server): requests per caller aren't recorded yet, so the platform keeps it "
+    "until they are",
+    "microsoft.containerregistry/registries": "platform tooling: image pulls per consumer aren't recorded, so the platform "
+    "keeps it",
+    "microsoft.keyvault/vaults": "platform tooling: operations per consumer aren't recorded, so the platform keeps it",
+    "microsoft.storage/storageaccounts": "shared storage: usage per consumer isn't recorded, so the platform keeps it",
+}
+MEASURABLE = {
+    "microsoft.search/searchservices": "AI Search",
+    "microsoft.documentdb/databaseaccounts": "Cosmos DB",
+    "microsoft.operationalinsights/workspaces": "Log Analytics",
+}
+DEFAULT_KEPT_REASON = "no usage per consumer is recorded for this resource, so the platform keeps it until it is"
+FIXES = {
+    "microsoft.search/searchservices": "Name each index <workloadid>-<purpose> (tagging standard, section 5.2), or map it to "
+    "its use case in rules.json (usageMapping).",
+    "microsoft.documentdb/databaseaccounts": "Name databases aip-<workloadid> or containers <workloadid>-<purpose> (naming "
+    "convention, README), or map them in rules.json (usageMapping).",
+    "microsoft.operationalinsights/workspaces": "Tag each source resource with its workloadid, or map it in rules.json "
+    "(usageMapping).",
+    FOUNDRY_TYPE: "Map each project to its use case in rules.json (foundryProjects): one project per agent (tagging "
+    "standard, section 5.2).",
+    ENDPOINT_TYPE: "Name the endpoint pe-<resource name>, with -<subresource> where needed, so it follows the resource it "
+    "serves.",
+}
+DEFAULT_FIX = "Map the usage items to their use case in rules.json (usageMapping)."
 
 
 def _list_names(values, limit: int = 3) -> str:
@@ -237,17 +283,9 @@ def _split_rows(
     return sorted(rows, key=lambda r: -r["cost"])
 
 
-def _method_parts(cost: float, measured: float, design: float, rule: float) -> list:
-    """The parts of a measured split as percentages of the resource's cost, from exact amounts, adding up to 100.0."""
-    named = [
-        (label, amount)
-        for label, amount in (
-            ("measured", measured),
-            ("shared by design", design),
-            ("rule", rule),
-        )
-        if abs(amount) > 1e-9
-    ]
+def _method_parts(cost: float, parts: list) -> list:
+    """Labelled amounts as percentages of the cost, from exact amounts, adding up to 100.0."""
+    named = [(label, amount) for label, amount in parts if abs(amount) > 1e-9]
     if not cost or not named:
         return []
     percents = _apportion([100.0 * amount / cost for _, amount in named], 100.0, 0.1)
@@ -317,6 +355,19 @@ def build_report(
     tag_findings = defaultdict(
         lambda: {"cost": 0.0, "resources": set()}
     )  # checks against the tagging standard
+    pool_types = {}  # shared resource -> its resource type
+    foundry_pool = defaultdict(
+        lambda: defaultdict(float)
+    )  # shared Foundry resource -> kind -> cost
+    foundry_direct = defaultdict(
+        lambda: defaultdict(float)
+    )  # Foundry base name -> use case -> project cost
+    app_usage = defaultdict(float)  # container apps' cost per consumer
+    owner_costs = defaultdict(
+        lambda: defaultdict(float)
+    )  # resource ID -> owner -> cost
+    resource_owner = {}  # resource base name -> owning workload
+    by_day = defaultdict(float)  # the whole export's cost per day (dashboard)
     today = today or datetime.now(UTC).date()
 
     for row in rows:
@@ -329,6 +380,16 @@ def build_report(
         environment = tags.get("environment", "").lower() or "(no environment tag)"
         costcenter = tags.get("costcenter", "") or "(no costcenter tag)"
         _check_tags(row, tags, rules.tag_standard, tag_findings, today)
+        rtype = (row.resource_type or "").lower()
+        if getattr(row, "day", ""):
+            by_day[row.day] += c
+        if workload:
+            owner = PLATFORM_TARGET if workload == PLATFORM_SHARED else workload
+            if row.resource_id:
+                owner_costs[row.resource_id.lower()][owner] += c
+            resource_owner.setdefault(_base_name(row.resource_name), owner)
+            if rtype == APP_TYPE:
+                app_usage[owner] += c
         resource_key = (
             row.resource_id or f"{row.resource_group}/{row.resource_name}"
         ).lower()
@@ -379,6 +440,7 @@ def build_report(
                     continue
                 if target and target != SHARED_TARGET:
                     agent = tags.get(rules.foundry_agent_tag, "").lower()
+                    foundry_direct[_base_name(row.resource_name)][target] += c
                     direct[target] += c
                     from_project[target] += c
                     foundry_total += c
@@ -405,13 +467,25 @@ def build_report(
             model = tags.get("chargebackmodel", "").lower()
             if model == SHARED_CONSUMPTION:
                 shared_pool += c
-                pool_by_resource[
-                    (
-                        row.resource_name or row.resource_id or "(unnamed)",
-                        row.resource_group,
-                        service,
+                key = (
+                    row.resource_name or row.resource_id or "(unnamed)",
+                    row.resource_group,
+                    service,
+                )
+                pool_by_resource[key] += c
+                pool_types.setdefault(key, rtype)
+                if (
+                    is_foundry or project
+                ):  # the project tag decides, whatever the resource type
+                    kind = (
+                        "shared-project"
+                        if project
+                        and rules.foundry_projects.get(project) == SHARED_TARGET
+                        else f"project:{project}"
+                        if project
+                        else "no-project"
                     )
-                ] += c
+                    foundry_pool[key][kind] += c
             else:
                 if model != PLATFORM_BASELINE:
                     unknown_model_cost += c
@@ -429,13 +503,9 @@ def build_report(
         by_service[(workload, service)] += c
         by_agent[(workload, tags.get("agentid", "").lower() or NO_AGENT)] += c
 
-    for project, cost in sorted(unknown_projects.items()):
-        warnings.append(
-            f"Foundry project '{project}' ({_r(cost)}) isn't mapped to a use case in rules.json "
-            "(foundryProjects); its cost was treated as shared."
-        )
+    extra_tag_findings = []
     if unknown_model_cost:
-        warnings.append(
+        extra_tag_findings.append(
             f"{_r(unknown_model_cost)} of platform-shared cost has no valid chargebackmodel; treated as platform-baseline "
             "(tagging standard, section 4.12)."
         )
@@ -448,51 +518,122 @@ def build_report(
     for row_cc, cost in shared_cc_moved.items():
         by_costcenter[row_cc] -= cost
 
-    # ---- share out the shared pool, resource by resource: measured usage where available, the rule otherwise
-    rule_weights = _rule_weights(direct, rules, warnings, shared_pool)
+    # ---- share out the shared pool, resource by resource, by measured usage only: no rule. What can't be measured is kept
+    # by the platform, with the reason; usage that can't be attributed awaits mapping, and is charged to no one.
     usage_lc = {k.lower(): v for k, v in (usage or {}).items()}
-    shares = defaultdict(float)
-    unallocated = 0.0
-    measured_cost = 0.0
-    kept_by_platform = 0.0
-    parts = []  # exact amounts per shared resource; rounded once, below
-    for (name, group, svc), cost in sorted(
-        pool_by_resource.items(), key=lambda kv: -kv[1]
-    ):
+    owners = {
+        rid: max(costs.items(), key=lambda kv: kv[1])[0]
+        for rid, costs in owner_costs.items()
+    }
+    known = (
+        set(direct)
+        | set(rules.foundry_projects.values())
+        | {w for _, w, _ in rules.usage_mapping}
+    ) - {SHARED_TARGET, PLATFORM_TARGET}
+    results, follow = {}, []
+    for key, cost in pool_by_resource.items():
+        name, group, _ = key
+        rtype = pool_types.get(key, "")
         entry = usage_lc.get((name or "").lower())
-        alloc, agent_alloc, method, signal = _allocate_resource(
-            cost, entry, rule_weights, rules, warnings, name
-        )
-        users = alloc.pop(
-            "__measured_users__", None
-        )  # use cases with measured usage of this resource
-        rule_part = alloc.pop("__rule_part__", 0.0)
-        design_part = alloc.pop("__shared_by_design__", 0.0)
-        platform_part = alloc.pop("__platform__", 0.0)
-        measured_part = cost - rule_part - design_part if method == "measured" else 0.0
-        measured_cost += measured_part
-        kept_by_platform += platform_part
-        for w, amount in alloc.items():
-            shares[w] += amount
-        left = cost - sum(alloc.values()) - platform_part
-        unallocated += left
+        if entry and any(v and v > 0 for v in (entry.get("units") or {}).values()):
+            results[key] = _allocate_measured(
+                cost, entry, rules, known, owners, rtype, name
+            )
+        elif key in foundry_pool:
+            results[key] = _allocate_foundry(cost, foundry_pool[key])
+        elif rtype == ENDPOINT_TYPE or _endpoint_parents(name):
+            follow.append((key, "endpoint"))
+        elif rtype in APP_ENVIRONMENT_TYPES or (
+            rtype == LOAD_BALANCER_TYPE and (group or "").lower().startswith("me_")
+        ):
+            follow.append((key, "apps"))
+        else:
+            results[key] = _kept(cost, rtype, MEASURABLE.get(rtype))
+
+    def split_of(base):
+        """Fractions of a resource's cost by consumer (use cases, "__kept__", "__awaiting__"), or None if unknown."""
+        amounts = defaultdict(float)
+        for k, r in results.items():
+            if _base_name(k[0]) == base:
+                for w, a in r["alloc"].items():
+                    amounts[w] += a
+                amounts["__kept__"] += r["kept"]
+                amounts["__awaiting__"] += r["awaiting"]
+        for w, a in foundry_direct.get(base, {}).items():
+            amounts[w] += a
+        if not any(amounts.values()) and base in resource_owner:
+            owner = resource_owner[base]
+            amounts["__kept__" if owner == PLATFORM_TARGET else owner] = 1.0
+        whole = sum(amounts.values())
+        return {k: v / whole for k, v in amounts.items() if v} if whole > 0 else None
+
+    for key, how in follow:
+        cost, name = pool_by_resource[key], key[0]
+        if how == "endpoint":
+            parent = fractions = None
+            for candidate in _endpoint_parents(name):
+                fractions = split_of(candidate)
+                if fractions:
+                    parent = candidate
+                    break
+            if fractions:
+                results[key] = _from_fractions(
+                    cost,
+                    fractions,
+                    f"follows {parent}",
+                    f"follows the usage of {parent}: the endpoint exists only to reach it",
+                )
+            else:
+                results[key] = _result(
+                    awaiting=cost,
+                    method="awaiting mapping",
+                    basis="no resource matches its name",
+                    awaiting_reason="the endpoint's name doesn't point to a resource in this report",
+                    awaiting_items=[(name, 100.0)],
+                    fix=FIXES[ENDPOINT_TYPE],
+                )
+        else:
+            whole = sum(app_usage.values())
+            if whole > 0:
+                fractions = {
+                    ("__kept__" if w == PLATFORM_TARGET else w): v / whole
+                    for w, v in app_usage.items()
+                    if v
+                }
+                results[key] = _from_fractions(
+                    cost,
+                    fractions,
+                    "follows the apps",
+                    "follows the container apps' usage: it serves only them",
+                )
+            else:
+                results[key] = _kept(
+                    cost,
+                    pool_types.get(key, ""),
+                    None,
+                    reason="no container apps' usage is recorded, so the platform keeps it",
+                )
+
+    shares = defaultdict(float)
+    kept_total = awaiting_total = 0.0
+    parts = []  # exact amounts per shared resource; rounded once, below
+    for key, cost in sorted(pool_by_resource.items(), key=lambda kv: -kv[1]):
+        r = results[key]
+        for w, a in r["alloc"].items():
+            shares[w] += a
+        kept_total += r["kept"]
+        awaiting_total += r["awaiting"]
         parts.append(
-            {
-                "resource": name,
-                "resourceGroup": group,
-                "service": svc,
-                "cost": cost,
-                "method": method,
-                "signal": signal,
-                "measured": measured_part,
-                "design": design_part,
-                "platform": platform_part,
-                "alloc": dict(alloc),
-                "agentAlloc": dict(agent_alloc),
-                "left": left,
-                "users": users,
-            }
+            dict(
+                r,
+                resource=key[0],
+                resourceGroup=key[1],
+                service=key[2],
+                cost=cost,
+                rtype=pool_types.get(key, ""),
+            )
         )
+    measured_cost = sum(shares.values())
     use_cases = sorted(shares, key=lambda w: -shares[w])
 
     # ---- displayed figures. Rounded once, here, with the largest-remainder method, so every table adds up exactly to
@@ -503,11 +644,10 @@ def build_report(
     )
     total_d, pool_d = _r(total), _r(shared_pool)
     pool_split = _apportion(
-        [shares.get(w, 0.0) for w in workloads] + [unallocated, kept_by_platform],
-        pool_d,
+        [shares.get(w, 0.0) for w in workloads] + [kept_total, awaiting_total], pool_d
     )
     share_d = dict(zip(workloads, pool_split))
-    unallocated_d, kept_d = pool_split[-2], pool_split[-1]
+    kept_d, awaiting_d = pool_split[-2], pool_split[-1]
     rest_split = _apportion(
         [direct.get(w, 0.0) for w in workloads] + [baseline, unattributed],
         total_d - pool_d,
@@ -532,7 +672,7 @@ def build_report(
                 f"{cc} ({_names(cc_resources[workload][cc])})"
                 for cc in sorted(cc_counter)
             )
-            warnings.append(
+            extra_tag_findings.append(
                 f"Use case '{workload}' carries more than one costcenter value: {listed}. Tags should carry "
                 "a single value per use case (tagging standard)."
             )
@@ -553,13 +693,13 @@ def build_report(
         )
 
     charged = sum(direct.values()) + sum(shares.values())
-    accounted = charged + baseline + unattributed + unallocated + kept_by_platform
+    accounted = charged + baseline + unattributed + kept_total + awaiting_total
     shown = (
         sum(s["total"] for s in statement)
         + baseline_d
         + unattributed_d
-        + unallocated_d
         + kept_d
+        + awaiting_d
     )
     reconciles = (
         abs(accounted - total) < 0.005 * max(1, len(statement) + 3)
@@ -570,17 +710,16 @@ def build_report(
             f"Statement does not reconcile: accounted {accounted} against total {total}."
         )
 
-    # ---- shared chargeback, one row per shared resource: each column adds up to the Summary's figure for it, and each
-    # row's shared cost is the sum of its row, so the sheet adds up both ways.
+    # ---- shared chargeback, one row per shared resource: what's charged to use cases and what the platform keeps, each
+    # column adding up to the Summary's figure. Awaiting mapping has its own sheet.
     cells = {
         w: _apportion([r["alloc"].get(w, 0.0) for r in parts], share_d[w])
         for w in use_cases
     }
-    kept_cells = _apportion([r["platform"] for r in parts], kept_d)
-    left_cells = _apportion([r["left"] for r in parts], unallocated_d)
-    shared_chargeback = []
+    kept_cells = _apportion([r["kept"] for r in parts], kept_d)
+    waiting_cells = _apportion([r["awaiting"] for r in parts], awaiting_d)
+    shared_chargeback, awaiting_rows = [], []
     for i, r in enumerate(parts):
-        rule_part = r["cost"] - r["measured"] - r["design"]
         amounts = sorted(
             (
                 (w, cells[w][i])
@@ -589,31 +728,50 @@ def build_report(
             ),
             key=lambda kv: -kv[1],
         )
-        shared_chargeback.append(
-            {
-                "resource": r["resource"],
-                "resourceGroup": r["resourceGroup"],
-                "service": r["service"],
-                "cost": _r(sum(a for _, a in amounts) + kept_cells[i] + left_cells[i]),
-                "method": r["method"],
-                "signal": r["signal"],
-                "measuredAmount": _r(r["measured"]),
-                "sharedByDesignAmount": _r(r["design"]),
-                "ruleAmount": _r(rule_part),
-                "methodParts": _method_parts(
-                    r["cost"], r["measured"], r["design"], rule_part
-                )
-                if r["method"] == "measured"
-                else [],
-                "keptByPlatform": kept_cells[i],
-                "allocations": [{"workloadid": w, "amount": a} for w, a in amounts],
-                "agentAllocations": [
-                    {"workloadid": w, "agentid": ag, "amount": _r(a)}
-                    for (w, ag), a in sorted(r["agentAlloc"].items())
-                ],
-                "unallocated": left_cells[i],
-            }
-        )
+        charged = sum(r["alloc"].values())
+        if amounts or kept_cells[i] or abs(charged + r["kept"]) > 1e-9:
+            shared_chargeback.append(
+                {
+                    "resource": r["resource"],
+                    "resourceGroup": r["resourceGroup"],
+                    "service": r["service"],
+                    "cost": _r(sum(a for _, a in amounts) + kept_cells[i]),
+                    "method": r["method"],
+                    "signal": r["basis"],
+                    "methodParts": (
+                        _method_parts(
+                            charged + r["kept"],
+                            [
+                                ("charged by usage", charged),
+                                ("kept by the platform", r["kept"]),
+                            ],
+                        )
+                        if r["method"] == "measured"
+                        else []
+                    ),
+                    "keptByPlatform": kept_cells[i],
+                    "keptReason": r["kept_reason"] if r["kept"] > 1e-9 else "",
+                    "allocations": [{"workloadid": w, "amount": a} for w, a in amounts],
+                    "agentAllocations": [
+                        {"workloadid": w, "agentid": ag, "amount": _r(a)}
+                        for (w, ag), a in sorted(r["agents"].items())
+                    ],
+                }
+            )
+        if abs(r["awaiting"]) > 1e-9 or waiting_cells[i]:
+            awaiting_rows.append(
+                {
+                    "resource": r["resource"],
+                    "service": r["service"],
+                    "amount": waiting_cells[i],
+                    "items": [
+                        {"item": k, "percent": round(pct, 1)}
+                        for k, pct in r["awaiting_items"]
+                    ],
+                    "reason": r["awaiting_reason"],
+                    "fix": r["fix"] or FIXES.get(r["rtype"], DEFAULT_FIX),
+                }
+            )
 
     # ---- call-outs found while building the figures
     partly = [
@@ -629,14 +787,14 @@ def build_report(
             else (f" ({days[0]} to {days[-1]})" if days else "")
         )
         since = f", tagged from {min(st['taggedDays'])}" if st["taggedDays"] else ""
-        warnings.append(
+        extra_tag_findings.append(
             f"{st['name']}: {_r(st['untagged'])} of its cost{when} carries no workloadid tag and is counted "
             f"as unattributed; {_r(st['tagged'])} is tagged{since}. The export carries each day's tags, so this "
             "is most likely a resource tagged during the period."
         )
     if len(partly) > 10:
-        warnings.append(
-            f"{len(partly) - 10} more resource(s) are partly tagged in the same way (see Tag compliance)."
+        extra_tag_findings.append(
+            f"{len(partly) - 10} more resource(s) are partly tagged in the same way."
         )
     for w in use_cases:
         if w not in direct and abs(shares[w]) >= 0.005:
@@ -647,35 +805,61 @@ def build_report(
                 if registered and w not in registered
                 else ""
             )
-            warnings.append(
+            extra_tag_findings.append(
                 f"Use case '{w}' is charged {share_d[w]:.2f} only through measured usage that rules.json maps "
                 f"to it, but no resource in this report carries workloadid '{w}'. Check that '{w}' is a "
                 "registered use case (tagging standard) before charging it." + status
             )
 
     policy = []
-    for w in use_cases:
-        paid = [
-            (r["resource"], cells[w][i])
-            for i, r in enumerate(parts)
-            if cells[w][i] and (r["users"] is None or w not in r["users"])
-        ]
-        amount = _r(sum(a for _, a in paid))
-        if abs(amount) >= 0.005:
-            top = ", ".join(
-                f"{n} {a:,.2f}"
-                for n, a in sorted(paid, key=lambda x: (-abs(x[1]), x[0]))[:3]
-            )
-            policy.append(
-                f"'{w}' pays {amount:.2f} of shared cost through the agreed rule ({rules.method}) for "
-                f"{len(paid)} shared resource(s) where it has no measured usage of its own (largest: {top}). "
-                "Every use case is charged this way wherever usage isn't measured."
-            )
+    kept_rows = sorted(
+        (
+            (r["resource"], r["keptByPlatform"])
+            for r in shared_chargeback
+            if r["keptByPlatform"]
+        ),
+        key=lambda x: (-abs(x[1]), x[0]),
+    )
+    if kept_d:
+        largest = ", ".join(f"{n} {a:,.2f}" for n, a in kept_rows[:3])
+        policy.append(
+            f"Kept by the platform: {kept_d:.2f} of shared cost on {len(kept_rows)} resource(s) whose usage per "
+            f"consumer isn't recorded (largest: {largest}). Each reason is on Shared chargeback."
+        )
+    if awaiting_d:
+        policy.append(
+            f"Awaiting mapping: {awaiting_d:.2f} on {len(awaiting_rows)} resource(s): usage exists but can't be "
+            "attributed yet, so it's charged to no one. See the Awaiting mapping sheet."
+        )
     if unattributed_d:
         policy.append(
             f"Unattributed cost of {unattributed_d:.2f} (resources without a valid workloadid) isn't charged to "
             "any use case; Tag compliance lists the resources."
         )
+    attention = []
+    if not reconciles:  # pragma: no cover - guards against future logic errors
+        attention.append(
+            {
+                "severity": "critical",
+                "amount": total_d,
+                "text": "The figures don't match the Azure bill this month, so treat them as provisional.",
+            }
+        )
+    for reason, amount in (
+        ("some usage can't be matched to one", awaiting_d),
+        ("some resources are missing their tags", unattributed_d),
+    ):
+        if total_d and amount >= 0.02 * abs(
+            total_d
+        ):  # plain words for business readers
+            attention.append(
+                {
+                    "severity": "high",
+                    "amount": amount,
+                    "text": f"{amount:,.2f} ({100 * amount / total_d:.0f}% of the total) isn't assigned to a use "
+                    f"case yet, because {reason}.",
+                }
+            )
 
     if len(currencies) > 1:
         warnings.append(
@@ -740,7 +924,7 @@ def build_report(
         "generatedAt": datetime.now(UTC).isoformat(timespec="seconds"),
         "currency": currencies.most_common(1)[0][0] if currencies else "",
         "costColumn": rules.cost_column,
-        "sharedCostMethod": rules.method,
+        "sharedCostMethod": "usage",
         "totals": {
             "total": total_d,
             "chargedToUseCases": _r(sum(s["total"] for s in statement)),
@@ -749,14 +933,16 @@ def build_report(
             "sharedPool": pool_d,
             "platformBaseline": baseline_d,
             "unattributed": unattributed_d,
-            "unallocatedShared": unallocated_d,
+            "awaitingMapping": awaiting_d,
             "keptByPlatform": kept_d,
         },
         "statement": statement,
         "reconciles": reconciles,
         "sharedChargeback": {
             "useCases": use_cases,
-            "method": rules.method,
+            "method": "usage",
+            "keptTotal": kept_d,
+            "awaitingTotal": awaiting_d,
             "measuredCost": _r(measured_cost),
             "measuredPercent": _r(100.0 * measured_cost / shared_pool)
             if shared_pool
@@ -799,52 +985,40 @@ def build_report(
             "resources": resources,
         },
         "warnings": warnings,
-        "tagFindings": _tag_messages(tag_findings, rules.tag_standard),
+        "tagFindings": _tag_messages(tag_findings, rules.tag_standard)
+        + extra_tag_findings,
         "policy": policy,
-        "openDecisions": [dict(d) for d in rules.open_decisions],
+        "attention": attention,
+        "daily": [
+            {"day": d, "cost": a}
+            for d, a in zip(
+                sorted(by_day),
+                _apportion(
+                    [by_day[d] for d in sorted(by_day)], _r(sum(by_day.values()))
+                ),
+            )
+        ],
+        "awaitingMapping": {"total": awaiting_d, "resources": awaiting_rows},
         "tagStandardVersion": rules.tag_standard.get("version", ""),
     }
 
 
-def _rule_weights(direct: dict, rules: Rules, warnings: list, pool: float) -> dict:
-    """Weights per use case for the agreed rule (sum <= 1); warnings explain anything left unallocated."""
-    if not pool:
-        return {}
-    if not direct:
-        warnings.append(
-            "Shared-consumption cost exists but no use case has direct cost; it stays unallocated."
-        )
-        return {}
-    if rules.method == "fixed":
-        for workload in direct:
-            if workload not in rules.fixed_percentages:
-                warnings.append(
-                    f"Use case '{workload}' has no fixed percentage in rules.json; it receives no shared cost."
-                )
-        weights = {}
-        for workload, pct in rules.fixed_percentages.items():
-            if workload in direct:
-                weights[workload] = pct / 100.0
-            else:
-                warnings.append(
-                    f"rules.json gives '{workload}' {pct}% but it has no cost this month; its part stays unallocated."
-                )
-        return weights
-    base = sum(v for v in direct.values() if v > 0)
-    if base <= 0:
-        warnings.append(
-            "Use cases have no positive direct cost to share in proportion to; shared cost stays unallocated."
-        )
-        return {}
-    return {w: max(v, 0.0) / base for w, v in direct.items()}
+def _base_name(name: str) -> str:
+    """A resource's own name, lower case, without the "@project" suffix Foundry adds to project-level rows."""
+    return (name or "").lower().split("@", 1)[0]
 
 
-def _unmatched_names(unmatched: dict, total: float, limit: int = 5) -> str:
-    """'Unmatched: a (81.2%), b (15.0%), and 3 more.' Largest first, names in full (they're needed for the mapping)."""
-    ranked = sorted(unmatched.items(), key=lambda kv: (-kv[1], str(kv[0])))
-    shown = ", ".join(f"{k} ({round(100 * v / total, 1)}%)" for k, v in ranked[:limit])
-    more = f", and {len(ranked) - limit} more" if len(ranked) > limit else ""
-    return f" Unmatched: {shown}{more}."
+def _endpoint_parents(name: str) -> list:
+    """Possible names of the resource a private endpoint serves: pe-<resource>, or pe-<resource>-<subresource>."""
+    base = _base_name(name)
+    if not base.startswith("pe-"):
+        return []
+    target = base[3:]
+    candidates = [target]
+    head, _, tail = target.rpartition("-")
+    if head and tail in SUBRESOURCES:
+        candidates.append(head)
+    return candidates
 
 
 _PROJECT_PREFIX = re.compile(
@@ -852,10 +1026,12 @@ _PROJECT_PREFIX = re.compile(
 )
 
 
-def _map_usage(key: str, entry, rules: Rules, known: set = frozenset()):
+def _map_usage(
+    key: str, entry, rules: Rules, known: set = frozenset(), owners: dict | None = None
+):
     """(target, project) for a usage key: "<database>/<container>" (Cosmos DB) or a single name. target is
     (workloadid, agentid) or None; workloadid may be a use case, "shared" or "platform". The first rule that applies wins
-    (tagging standard, section 4.13):
+    (naming convention, README; AI Search indexes and blob containers: tagging standard, section 5.2):
       1. a container named after a Foundry project's internal ID (the agent service's storage) -> foundryProjects;
       2. an explicit usageMapping line (exceptions, agent splits);
       3. a database aip-<workloadid> -> that use case;
@@ -872,6 +1048,11 @@ def _map_usage(key: str, entry, rules: Rules, known: set = frozenset()):
     explicit = rules.map_usage_key(key)
     if explicit:
         return explicit, project
+    owner = (owners or {}).get(lowered)
+    if (
+        lowered.startswith("/subscriptions/") and owner
+    ):  # a source resource: its own workloadid tag decides
+        return (owner, ""), project
     if database.startswith("aip-") and database[4:] in known:
         return (database[4:], ""), project
     prefix = container.split("-", 1)[0] if "-" in container else ""
@@ -882,114 +1063,176 @@ def _map_usage(key: str, entry, rules: Rules, known: set = frozenset()):
     return None, project
 
 
-def _allocate_resource(
-    cost: float, entry, rule_weights: dict, rules: Rules, warnings: list, name: str
-):
-    """Splits one shared resource's cost. Returns (allocations, agent allocations, method, signal).
+def _result(**kw) -> dict:
+    base = {
+        "alloc": {},
+        "agents": {},
+        "kept": 0.0,
+        "awaiting": 0.0,
+        "method": "",
+        "basis": "",
+        "kept_reason": "",
+        "awaiting_reason": "",
+        "awaiting_items": [],
+        "fix": "",
+    }
+    base.update(kw)
+    return base
 
-    Measured: each use case gets the cost in proportion to its measured usage. Usage mapped to "shared" is split by
-    the agreed rule by design; usage mapped to "platform" is kept by the platform; usage that matches nothing is split
-    by the agreed rule and reported. Rule: the agreed rule's weights. The allocations dict carries "__rule_part__"
-    (unmatched, split by the rule), "__shared_by_design__" and "__platform__"."""
-    alloc, agent_alloc = defaultdict(float), defaultdict(float)
-    if (
-        (name or "").lower() in rules.shared_by_design
-    ):  # split by the agreed rule on purpose (rules.json)
-        for workload, weight in rule_weights.items():
-            alloc[workload] += cost * weight
-        alloc["__shared_by_design__"] = cost
-        return (
-            dict(alloc),
-            {},
-            "shared by design",
-            "agreed rule (" + rules.method + "), by design (rules.json)",
+
+def _kept(
+    cost: float, rtype: str, measurable: str | None = None, reason: str | None = None
+) -> dict:
+    """The platform keeps the whole cost, with the reason (by resource type, or a measurement that couldn't be read)."""
+    if reason is None:
+        reason = (
+            f"its {measurable} usage couldn't be read this month (see Warnings), so the platform keeps it"
+            if measurable
+            else KEPT_REASONS.get(rtype, DEFAULT_KEPT_REASON)
         )
-    units = (entry or {}).get("units") or {}
+    return _result(
+        kept=cost, method="kept by the platform", basis=reason, kept_reason=reason
+    )
+
+
+def _from_fractions(cost: float, fractions: dict, method: str, basis: str) -> dict:
+    """Split like another resource (a private endpoint like the resource it serves, the load balancer like the apps)."""
+    alloc = {
+        w: cost * f
+        for w, f in fractions.items()
+        if w not in ("__kept__", "__awaiting__")
+    }
+    return _result(
+        alloc=alloc,
+        kept=cost * fractions.get("__kept__", 0.0),
+        awaiting=cost * fractions.get("__awaiting__", 0.0),
+        method=method,
+        basis=basis,
+        kept_reason=basis,
+        awaiting_reason=basis + "; part of that usage awaits mapping",
+        fix="Resolved with that resource's mapping.",
+    )
+
+
+def _allocate_foundry(cost: float, kinds: dict) -> dict:
+    """The shared Foundry's pool: the shared project (used by all agents by design) and usage without a project are kept
+    by the platform; a project not mapped in rules.json awaits mapping."""
+    reasons = []
+    if kinds.get("shared-project"):
+        reasons.append("the shared Foundry project is used by all agents by design")
+    if kinds.get("no-project"):
+        reasons.append(
+            "Foundry records no project for this usage (partner models, or calls outside a project)"
+        )
+    kept = kinds.get("shared-project", 0.0) + kinds.get("no-project", 0.0)
+    unknown = {
+        k.split(":", 1)[1]: v for k, v in kinds.items() if k.startswith("project:")
+    }
+    awaiting = sum(unknown.values())
+    whole = sum(kinds.values()) or 1.0
+    kept_reason = "; ".join(reasons) + ", so the platform keeps it" if reasons else ""
+    method = (
+        "kept by the platform"
+        if not awaiting
+        else ("awaiting mapping" if not kept else "kept, and awaiting mapping")
+    )
+    return _result(
+        kept=kept,
+        awaiting=awaiting,
+        method=method,
+        basis=kept_reason or "projects not mapped in rules.json",
+        kept_reason=kept_reason,
+        awaiting_reason="Foundry project(s) not mapped to a use case in rules.json",
+        awaiting_items=[
+            (f"project {k}", 100 * v / whole)
+            for k, v in sorted(unknown.items(), key=lambda kv: -kv[1])
+        ],
+        fix=FIXES[FOUNDRY_TYPE],
+    )
+
+
+def _allocate_measured(
+    cost: float, entry, rules: Rules, known: set, owners: dict, rtype: str, name: str
+) -> dict:
+    """Splits one shared resource by its measured usage: each consumer pays its share. The platform's own usage and usage
+    shared by design are kept by the platform; usage that matches no one awaits mapping."""
+    units = entry.get("units") or {}
     total = sum(v for v in units.values() if v and v > 0)
-    if entry and total > 0:
-        mapped, by_design, platform, unmatched = (
-            defaultdict(float),
-            0.0,
-            0.0,
-            defaultdict(float),
+    mapped, unmatched, orphaned = (
+        defaultdict(float),
+        defaultdict(float),
+        defaultdict(float),
+    )
+    by_design = platform = 0.0
+    declared = bool(entry.get("projects"))
+    for key, value in units.items():
+        if not value or value <= 0:
+            continue
+        target, project = _map_usage(key, entry, rules, known, owners)
+        if target and target[0] == SHARED_TARGET:
+            by_design += value
+        elif target and target[0] == PLATFORM_TARGET:
+            platform += value
+        elif target:
+            mapped[target] += value
+        elif (
+            declared
+            and not project
+            and _PROJECT_PREFIX.match((key or "").lower().rpartition("/")[2])
+        ):
+            orphaned[key] += value
+        else:
+            unmatched[f"{key} (project {project})" if project else key] += value
+    alloc, agents = defaultdict(float), defaultdict(float)
+    for (workload, agent), value in mapped.items():
+        amount = cost * value / total
+        alloc[workload] += amount
+        if agent:
+            agents[(workload, agent)] += amount
+    kept_reasons = []
+    if platform:
+        kept_reasons.append("the platform's own usage")
+    if by_design:
+        kept_reasons.append(
+            "usage shared by design (for example the shared Foundry project), with no record per consumer"
         )
-        orphaned = defaultdict(
-            float
-        )  # agent storage of a project ID that matches no declared project
-        declared = bool((entry or {}).get("projects"))
-        special = {SHARED_TARGET, PLATFORM_TARGET}
-        known = (
-            set(rule_weights)
-            | {w for w in rules.foundry_projects.values()}
-            | {w for _, w, _ in rules.usage_mapping}
-        ) - special
-        for key, value in units.items():
-            if not value or value <= 0:
-                continue
-            target, project = _map_usage(key, entry, rules, known)
-            if target and target[0] == SHARED_TARGET:
-                by_design += value
-            elif target and target[0] == PLATFORM_TARGET:
-                platform += value
-            elif target:
-                mapped[target] += value
-            elif (
-                declared
-                and not project
-                and _PROJECT_PREFIX.match((key or "").lower().rpartition("/")[2])
-            ):
-                orphaned[key] += value
-            else:
-                unmatched[f"{key} (project {project})" if project else key] += value
-        if orphaned:
-            ids = sorted(
-                {
-                    _PROJECT_PREFIX.match(k.lower().rpartition("/")[2]).group(1)
-                    for k in orphaned
-                }
-            )
-            share = sum(orphaned.values())
-            warnings.append(
-                f"{name}: orphaned agent storage: {len(orphaned)} container(s) named after Foundry project "
-                f"ID(s) {', '.join(ids)}, which match no project in the declared Foundry account(s); their "
-                f"{round(100 * share / total, 1)}% ({cost * share / total:,.2f}) was split by the agreed rule. "
-                "Tagging standard, section 4.13."
-            )
-        unmapped = sum(unmatched.values()) + sum(orphaned.values())
-        if mapped or by_design or platform:
-            for (workload, agent), value in mapped.items():
-                amount = cost * value / total
-                alloc[workload] += amount
-                if agent:
-                    agent_alloc[(workload, agent)] += amount
-            design_part, rule_part = cost * by_design / total, cost * unmapped / total
-            if unmatched:
-                warnings.append(
-                    f"{name}: {round(100 * sum(unmatched.values()) / total, 1)}% of measured usage matches no "
-                    "use case in rules.json (usageMapping); that part was split by the agreed rule."
-                    + _unmatched_names(unmatched, total)
-                )
-            for workload, weight in rule_weights.items():
-                alloc[workload] += (design_part + rule_part) * weight
-            alloc["__rule_part__"] = rule_part
-            alloc["__shared_by_design__"] = design_part
-            alloc["__platform__"] = cost * platform / total
-            alloc["__measured_users__"] = frozenset(
-                w for (w, _), v in mapped.items() if v > 0
-            )
-            return (
-                dict(alloc),
-                dict(agent_alloc),
-                "measured",
-                entry.get("signal", "measured usage"),
-            )
-        warnings.append(
-            f"{name}: measured usage found, but none matches a use case in rules.json; split by the agreed rule."
-            + _unmatched_names(unmatched, total)
+    waiting = {**unmatched, **orphaned}
+    awaiting_reasons = []
+    if unmatched:
+        awaiting_reasons.append(
+            "usage items not named per the standard or mapped in rules.json"
         )
-    for workload, weight in rule_weights.items():
-        alloc[workload] += cost * weight
-    return dict(alloc), dict(agent_alloc), "rule", "agreed rule (" + rules.method + ")"
+    if orphaned:
+        ids = sorted(
+            {
+                _PROJECT_PREFIX.match(k.lower().rpartition("/")[2]).group(1)
+                for k in orphaned
+            }
+        )
+        awaiting_reasons.append(
+            f"agent storage named after Foundry project ID(s) {', '.join(ids)}, which match no project "
+            "in the declared Foundry account(s)"
+        )
+    items = sorted(waiting.items(), key=lambda kv: (-kv[1], str(kv[0])))
+    return _result(
+        alloc=dict(alloc),
+        agents=dict(agents),
+        kept=cost * (by_design + platform) / total,
+        awaiting=cost * sum(waiting.values()) / total,
+        method="measured",
+        basis=entry.get("signal", "measured usage"),
+        kept_reason="kept by the platform: " + "; ".join(kept_reasons)
+        if kept_reasons
+        else "",
+        awaiting_reason="; ".join(awaiting_reasons),
+        awaiting_items=[(k, 100 * v / total) for k, v in items[:5]]
+        + (
+            [(f"and {len(items) - 5} more", 100 * sum(v for _, v in items[5:]) / total)]
+            if len(items) > 5
+            else []
+        ),
+        fix=FIXES.get(rtype, DEFAULT_FIX),
+    )
 
 
 def statement_csv(report: dict) -> str:
@@ -1007,9 +1250,13 @@ def statement_csv(report: dict) -> str:
     lines.append(
         f"{report['period']},unattributed,,{t['unattributed']},,{t['unattributed']}"
     )
-    if t["unallocatedShared"]:
+    if t.get("keptByPlatform"):
         lines.append(
-            f"{report['period']},unallocated-shared,,{t['unallocatedShared']},,{t['unallocatedShared']}"
+            f"{report['period']},kept-by-platform,,{t['keptByPlatform']},,{t['keptByPlatform']}"
+        )
+    if t.get("awaitingMapping"):
+        lines.append(
+            f"{report['period']},awaiting-mapping,,{t['awaitingMapping']},,{t['awaitingMapping']}"
         )
     lines.append(f"{report['period']},TOTAL,,,,{t['total']}")
     return "\n".join(lines) + "\n"

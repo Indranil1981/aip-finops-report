@@ -167,7 +167,7 @@ class CollectNotes(unittest.TestCase):
         self.assertEqual(
             law,
             "Log Analytics usage not collected (Log Analytics rejected the query); "
-            "its cost was split by the agreed rule.",
+            "the platform keeps its cost this month.",
         )
         for n in notes:
             self.assertNotIn("\n", n)
@@ -253,7 +253,7 @@ class CollectNotes(unittest.TestCase):
         usage, notes, logs = self.run_collect(logs_result=partial)
         self.assertEqual(usage["LAW-X"]["units"], {"/r/aca": 300, "/r/func": 100})
         self.assertIn(
-            "Log Analytics usage partially collected; the rest of its cost was split by the agreed rule.",
+            "Log Analytics usage partially collected; its cost was split by the usage that was read.",
             notes,
         )
         self.assertTrue(any("query limit" in line for line in logs))

@@ -483,10 +483,9 @@ SCENARIO_AXES = {
     "measured_usage": (
         False,
         True,
-    ),  # shared costs split by measured usage, or by the agreed rule only
+    ),  # measured usage collected, or none (the platform keeps what needs it)
     "gzip": (True, False),  # the export's file format
     "days": (1, 30),  # a one-day export, or a full month
-    "method": ("proportional", "fixed"),  # the agreed rule for shared costs
 }
 
 
@@ -520,8 +519,31 @@ def expected_figures(days: int, second_use_case: bool = False) -> dict:
         "fromProjects": 0.0,
     }
     direct, from_projects = {}, {}
+    apps, follows_apps, kept = (
+        {},
+        0.0,
+        0.0,
+    )  # shared cost without usage data: follows the apps, or the platform keeps it
     for name, rg, rtype, svc, tags, daily in resources(second_use_case):
         cost = round(daily, 2)
+        workload = tags.get("workloadid")
+        if rtype == "microsoft.app/containerapps" and workload:
+            owner = "platform" if workload == "platform-shared" else workload
+            apps[owner] = apps.get(owner, 0.0) + cost
+        if (
+            workload == "platform-shared"
+            and not tags.get("project")
+            and tags.get("chargebackmodel") == "shared-consumption"
+        ):
+            if rtype == "microsoft.app/managedenvironments" or (
+                rtype == "microsoft.network/loadbalancers"
+                and rg.lower().startswith("me_")
+            ):
+                follows_apps += (
+                    cost  # the environment serves only the apps: it follows their usage
+                )
+            else:
+                kept += cost  # no usage recorded in this sample: the platform keeps it
         sums["total"] += cost
         workload = tags.get("workloadid")
         if rtype == FOUNDRY[1]:
@@ -544,6 +566,15 @@ def expected_figures(days: int, second_use_case: bool = False) -> dict:
     out = {k: round(days * v, 2) for k, v in sums.items()}
     out["direct"] = {k: round(days * v, 2) for k, v in direct.items()}
     out["fromProject"] = {k: round(days * v, 2) for k, v in from_projects.items()}
+    whole = sum(apps.values())
+    share = (
+        {k: follows_apps * v / whole for k, v in apps.items() if k != "platform"}
+        if whole
+        else {}
+    )
+    out["sharedShare"] = {k: round(days * v, 2) for k, v in share.items()}
+    out["keptByPlatform"] = round(days * (kept + follows_apps - sum(share.values())), 2)
+    out["awaitingMapping"] = 0.0
     return out
 
 

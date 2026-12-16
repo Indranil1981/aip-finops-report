@@ -1,6 +1,8 @@
-# Release pipeline for the FinOps report in DEV: on each merge into main, run the tests, build the code package,
-# and (after the DEV environment's approval) publish it to the Function App and check it answers.
-# QA and PROD have their own pipelines, started manually (deploy-finops-qa.yml, deploy-finops-prod.yml).
+# Release pipeline for the FinOps report: on each merge into main, run the static analysis and the tests, build the
+# code package once, then release that same package to DEV, then QA, then PROD, each after its environment's
+# approval. QA and PROD release only from main. The QA and PROD stages, and the security gate, are included once
+# switched on in finops-config.yml (QA_RELEASE_ENABLED, PROD_RELEASE_ENABLED, SECURITY_GATE_ENABLED).
+# The file keeps its name so the existing pipeline (aip-finops-report-dev) keeps working.
 trigger:
   branches:
     include:
@@ -20,15 +22,26 @@ variables:
     value: "false" # true for debugging
 
 stages:
+  - template: ../templates/static-analysis-template.yml
+    parameters:
+      PYTHON_VERSION: $(PYTHON_VERSION)
+
   - template: ../templates/test-template.yml
     parameters:
       PYTHON_VERSION: $(PYTHON_VERSION)
+
+  - ${{ if eq(variables.SECURITY_GATE_ENABLED, 'true') }}:
+    - template: ../templates/security-scan-template.yml
+      parameters:
+        ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)
 
   - template: ../templates/build-template.yml
     parameters:
       ACA_POOL: $(DEV_ACA_POOL)
       PYTHON_VERSION: $(PYTHON_VERSION)
+      SECURITY_GATE_ENABLED: ${{ variables.SECURITY_GATE_ENABLED }}
 
+  # DEV keeps the template's default stage name (Release, after Build), so it works with any copy of the template.
   - template: ../templates/deployment-template.yml
     parameters:
       STAGE_DISPLAY_NAME: Release to DEV
@@ -39,3 +52,29 @@ stages:
       ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)
       RESOURCE_GROUP: $(DEV_RESOURCE_GROUP)
       FUNCTION_APP_NAME: $(DEV_FUNCTION_APP_NAME)
+
+  - ${{ if eq(variables.QA_RELEASE_ENABLED, 'true') }}:
+    - template: ../templates/deployment-template.yml
+      parameters:
+        STAGE_NAME: Release_QA
+        DEPENDS_ON: Release
+        STAGE_DISPLAY_NAME: Release to QA
+        CONDITION: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+        DEPLOYMENT_ENVIRONMENT: $(QA_DEPLOYMENT_ENVIRONMENT)
+        ACA_POOL: $(QA_ACA_POOL)
+        ADO_SERVICE_CONNECTION: $(QA_ADO_SERVICE_CONNECTION)
+        RESOURCE_GROUP: $(QA_RESOURCE_GROUP)
+        FUNCTION_APP_NAME: $(QA_FUNCTION_APP_NAME)
+
+  - ${{ if and(eq(variables.QA_RELEASE_ENABLED, 'true'), eq(variables.PROD_RELEASE_ENABLED, 'true')) }}:
+    - template: ../templates/deployment-template.yml
+      parameters:
+        STAGE_NAME: Release_PROD
+        DEPENDS_ON: Release_QA
+        STAGE_DISPLAY_NAME: Release to PROD
+        CONDITION: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+        DEPLOYMENT_ENVIRONMENT: $(PROD_DEPLOYMENT_ENVIRONMENT)
+        ACA_POOL: $(PROD_ACA_POOL)
+        ADO_SERVICE_CONNECTION: $(PROD_ADO_SERVICE_CONNECTION)
+        RESOURCE_GROUP: $(PROD_RESOURCE_GROUP)
+        FUNCTION_APP_NAME: $(PROD_FUNCTION_APP_NAME)

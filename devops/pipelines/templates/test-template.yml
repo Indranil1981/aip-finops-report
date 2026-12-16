@@ -1,5 +1,6 @@
-# Stage template: the tests and the code checks, on a Microsoft-hosted agent (ubuntu-latest): they need no access to
-# private resources, so they don't use the self-hosted pool. uv installs exactly the versions locked in uv.lock.
+# Stage template: the tests, after the static analysis stage (static-analysis-template.yml), on a Microsoft-hosted
+# agent (ubuntu-latest): they need no access to private resources, so they don't use the self-hosted pool. uv installs
+# exactly the versions locked in uv.lock.
 parameters:
   - name: PYTHON_VERSION
     type: string
@@ -12,7 +13,8 @@ parameters:
 
 stages:
   - stage: Test
-    displayName: Run the tests and code checks
+    displayName: Run the tests
+    dependsOn: StaticAnalysis
     jobs:
       - job: test
         displayName: Run the tests
@@ -59,25 +61,3 @@ stages:
             condition: succeededOrFailed()
             inputs:
               summaryFileLocation: $(Agent.TempDirectory)/coverage.xml
-
-      - job: lint
-        displayName: Check the code (ruff)
-        pool:
-          vmImage: ubuntu-latest
-        steps:
-          - task: UsePythonVersion@0
-            displayName: Use Python ${{ parameters.PYTHON_VERSION }}
-            inputs:
-              versionSpec: ${{ parameters.PYTHON_VERSION }}
-
-          - script: python -m pip install "uv==${{ parameters.UV_VERSION }}"
-            displayName: Install uv
-
-          - script: uv sync --locked --only-group dev
-            displayName: Install the locked code-quality tools
-
-          - script: uv run --no-sync ruff check .
-            displayName: Lint (ruff check)
-
-          - script: uv run --no-sync ruff format --check .
-            displayName: Formatting (ruff format)

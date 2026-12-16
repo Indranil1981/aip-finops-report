@@ -2,8 +2,9 @@
 
 An Excel chargeback report for the AI Platform, built and emailed by **one Azure Function App**, on a schedule or on
 demand. It shows each use case's cost: its direct cost, its model cost through the Foundry project tag, and its share
-of shared services, split by measured usage where Azure gives a signal and by an agreed rule otherwise. Every figure
-reconciles to the Azure bill.
+of shared services, charged by measured usage only: each use case pays its share of what it uses, and nothing for what
+it doesn't. What can't be measured is kept by the platform, with the reason; usage that can't be attributed awaits
+mapping. Every figure reconciles to the Azure bill.
 
 **Who does what:** Infra creates, configures and owns every Azure resource. Accenture provides this package (the code,
 the setup script and the test checklist), generates test usage and checks the results.
@@ -28,13 +29,13 @@ Until email is configured, the workbook can always be downloaded from `/api/repo
 | Folder | What it is |
 |---|---|
 | `api/` | The Function App (Python 3.11): chargeback engine, workbook, email, and the four functions above |
-| `api/rules.json` | Chargeback rules: Foundry project to use case (ACC, and the POC's test use case `tst`), agents, usage mapping, the shared-cost rule, the tagging standard's allowed values, open decisions |
+| `api/rules.json` | Chargeback rules: Foundry project to use case, agents, usage mapping, the tagging standard's allowed values |
 | `scripts/` | `setup-function.ps1` (optional script for Infra) and `check-tags.ps1` (read-only tag check) |
 | `docs/` | Infra handover, manual setup in the portal, email, CI/CD pipeline, test plan, architecture |
 | `tools/` | `make_package.py` builds the code package |
 | `tests/` | Automated tests (pytest): unit tests, the full chain on generated data, every scenario combination, the pipeline files. All test data is generated in code (`tests/factories.py`, `tests/conftest.py`) |
 | `pyproject.toml`, `uv.lock` | Dependencies, managed with uv: the app's packages, plus the `test` and `dev` groups. `api/requirements.txt` is exported from `uv.lock` (Azure Functions installs only from a requirements file) |
-| `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, pull request checks, DEV, QA and PROD releases), `templates/` (test and lint, security scan, build, release stages), `scripts/` (requirements export, security gating, health check) |
+| `devops/pipelines/` | The CI/CD pipelines, in the AI Platform's structure: `finops/` (settings, pull request checks, DEV, QA and PROD releases), `templates/` (static analysis, tests, security scan, build, release stages), `scripts/` (requirements export, security gating, health check) |
 
 ## Run it locally (no Azure needed)
 
@@ -44,7 +45,7 @@ With [uv](https://docs.astral.sh/uv/) installed. Behind the company proxy, add `
 ```powershell
 uv sync --group test                                  # the locked packages: app, tests and code-quality tools
 uv run pytest                                         # the full test suite
-uv run ruff check . ; uv run ruff format --check .    # the code checks the pipeline runs
+uv run pre-commit run --all-files                     # the code checks the pipeline runs (Static Analysis)
 uv run python tests/factories.py --out sample-export --month 2026-11
 cd api; uv run python -m report --exports ../sample-export --period 2026-11 --out ../aip-chargeback-2026-11.xlsx; cd ..
 ```
@@ -82,10 +83,12 @@ Commit all three files. The pipeline fails if `api/requirements.txt` no longer m
 ## CI/CD in Azure DevOps
 
 `devops/pipelines/finops/test-finops.yml` runs on every pull request (through the build validation policy on `main`),
-and weekly on `main`: the tests with coverage, the code checks (ruff), and GitHub Advanced Security (CodeQL and
-dependency scanning) with a gate that fails on open High or Critical dependency vulnerabilities. `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: tests, builds the package and,
-after the DEV environment's approval, publishes it to the DEV Function App and checks it answers. The tests run on a
-Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
+and weekly on `main`: the static analysis (the pre-commit hooks, ruff included), the tests with coverage, and GitHub
+Advanced Security (CodeQL and dependency scanning) with a gate that fails on open High or Critical dependency
+vulnerabilities. `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: static analysis and
+tests, builds the package once, and releases that same package to DEV, then QA, then PROD, each after its
+environment's approval, checking each Function App answers. QA, PROD and the security gate in this pipeline switch on
+in `finops-config.yml` (see `docs/pipeline.md`). The tests run on a Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
 (`POOL-AIP-DEV`), whose machines already trust the company proxy, and publish with Azure Functions Core Tools as the
 platform's other Function App pipelines do; settings are in
 `devops/pipelines/finops/finops-config.yml`. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
@@ -133,7 +136,7 @@ Every failure returns JSON with `error` (what happened), `kind` (a short code, a
 | Which month | `REPORT_PERIOD`: `previous-month` or `month-to-date` (use `month-to-date` during the POC) |
 | The mail server | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD` (Key Vault references) |
 | Sender, copies, replies | `REPORT_SENDER`, `REPORT_SENDER_NAME`, `REPORT_CC`, `REPORT_BCC`, `REPORT_REPLY_TO` |
-| Subject and wording | `REPORT_SUBJECT_TEMPLATE`, `REPORT_INTRO`, `REPORT_FOOTER`, `REPORT_MAX_NOTES` |
+| Subject and wording | `REPORT_SUBJECT_TEMPLATE`, `REPORT_GREETING`, `REPORT_INTRO`, `REPORT_SIGN_OFF`, `REPORT_FOOTER`, `REPORT_MAX_NOTES` |
 | Attachment rules | `REPORT_ATTACH_WORKBOOK`, `REPORT_MAX_ATTACHMENT_MB`, `REPORT_SEND_WHEN_NOT_RECONCILED` |
 | Retries and timeouts | `SMTP_RETRIES`, `SMTP_RETRY_DELAY_SECONDS`, `SMTP_TIMEOUT_SECONDS`, `SMTP_EHLO_NAME` |
 | Pause the schedule | `AzureWebJobs.scheduled_report.Disabled` = `true` |
@@ -150,82 +153,128 @@ environment, whose largest resources are listed in the notes), so the report sti
 name and the email subject carry the environment (`aip-chargeback-dev-2026-12.xlsx`, "AI Platform chargeback (DEV)").
 Each environment's `USAGE_*` settings point at that environment's shared resources.
 
-## Measured usage for shared resources
+## How shared cost is charged: measured usage only
 
-| Shared service | Signal | App setting |
+**Each consumer (every use case, FinOps included, and the platform itself) pays its measured share of a shared
+resource, and nothing for a shared resource it doesn't use.** There's no proportional or fixed rule. For each shared
+resource (tagged `workloadid = platform-shared` and `chargebackmodel = shared-consumption`):
+
+| Shared resource | Basis | If the basis isn't available |
 |---|---|---|
-| Cosmos DB | Billed throughput per database and container (Azure Monitor metrics); request units if unreadable | Found from the tags |
-| AI Search | Index size (storage plus vectors) per index; queries per index if sizes are unreadable; else the rule | Found from the tags |
-| Log Analytics | Billable data per source resource | `USAGE_LAW_RESOURCE_NAME` |
+| Cosmos DB | Billed throughput per database and container (Azure Monitor); request units consumed if unreadable | Kept by the platform, with the reason |
+| Log Analytics | Billable data per source resource; each source resource's own `workloadid` tag decides who pays (FinOps pays exactly its own logs) | Kept by the platform, with the reason |
+| AI Search | Index size per index; queries per index if sizes are unreadable | Kept by the platform, with the reason |
+| Foundry (shared account) | Model usage per project, through the project tag (charged directly, Summary) | The shared project and usage without a project are kept by the platform; an unmapped project awaits mapping |
+| Private endpoints | **Follow the resource they serve**: `pe-<resource>` (or `pe-<resource>-<subresource>`) is split exactly like that resource | A name that points to no resource awaits mapping |
+| Container Apps load balancer and environment | **Follow the apps**: split by each consumer's share of the container apps' cost in the report | Kept by the platform if no apps' cost is recorded |
+| Shared MCP server, container registry, Key Vault, shared storage, anything else | No usage per consumer is recorded | Kept by the platform, with the reason (Basis column) |
+
+Within a measured resource, the platform's own usage and usage shared by design (the shared Foundry project, `shared-`
+containers) are **kept by the platform**; usage that matches no one **awaits mapping**.
+
+**Three kinds of cost that no use case pays, each shown separately:**
+
+| Category | Meaning | Where it's shown |
+|---|---|---|
+| Kept by the platform | Platform cost (`platform-baseline`), and shared cost whose usage per consumer isn't recorded, each with the reason | Summary; Shared platform; Shared chargeback (Basis column) |
+| Awaiting mapping | Usage exists but can't be attributed yet, because names don't follow the standard or aren't mapped in `rules.json` | Its own sheet, with the items, the reason and the fix; one line in the Summary |
+| Unattributed | Resources without a valid `workloadid` tag | Tag compliance |
+
+### Naming, so usage can be attributed
+
+From the AI Platform Resource Tagging Standard, **section 5.2 (things that can't carry tags)**:
+
+- **AI Search indexes**: names start with `<workloadid>-` (for example `acc-tender-documents`). An index that doesn't
+  (such as Foundry's `ks-file-52-index`) awaits mapping until it's renamed or mapped in `usageMapping`.
+- **Blob containers and Data Lake folders**: names start with the workloadid.
+- **Foundry**: one project per agent, listed in `foundryProjects` (project name → use case, `shared` or `platform`).
+
+Cosmos DB naming convention (this README; it isn't in the standard document): a database `aip-<workloadid>` belongs to
+that use case; in a shared database, a container `<workloadid>-<purpose>` belongs to that use case and `shared-<purpose>`
+is shared by design. Each usage key is attributed by the first rule that applies: a container named after a Foundry
+project's ID → that project in `foundryProjects`; an explicit `usageMapping` line (exceptions, agent splits); a source
+resource ID → that resource's own `workloadid`; the database or container name rules above. The use-case rules apply
+only to use cases the report knows (with cost, or in the rules), so a container such as `app-logs` isn't guessed.
 
 Foundry's agent service stores each project's threads, agents and run state in Cosmos DB containers named after the
 project's internal ID (`<ID>-thread-message-store`, `<ID>-run-state-v1`, …). With `USAGE_FOUNDRY_ACCOUNT_IDS` set, the
-report looks up each project's ID (read-only) and maps those containers through `foundryProjects` (project name → use
-case), the same mapping as the model cost: a new use case's project needs one readable line, no IDs. Besides a use case,
-`foundryProjects` and `usageMapping` accept two targets: `shared` (split among use cases by the agreed rule, by design,
-without a warning; used for the platform's shared project, `proj-azeu-aip-shd-dev`) and `platform` (kept by the
-platform). The Shared chargeback sheet shows each resource's parts, for example "measured 34.6%, shared by design 65.4%".
+report looks up each project's ID (read-only) and maps those containers through `foundryProjects`, the same mapping as
+the model cost. Containers named after a project ID that matches no project in the declared account are orphaned agent
+storage: they await mapping, with their share.
 
 Cosmos DB is split by **billed throughput**, because the account is billed for the throughput each container reserves,
-used or not (storage and backup are a negligible part of its cost). For each database and container, the report sums
-the hourly `ProvisionedThroughput` (the RU/s billed in each hour: manual containers at the RU/s set, autoscale ones at the
-highest RU/s scaled to, never below 10% of their maximum) and weights autoscale containers by 1.5, the autoscale rate;
-if that can't be read, it falls back to request units consumed, with a note. Usage is read per database and container
-(`<database>/<container>`, all of them: Azure Monitor returns only 10 series by default, so the query asks for every
-one). Containers named after a Foundry project ID that matches no project in the declared account are called out as
-orphaned agent storage, with their cost. Each key is attributed by the first rule that applies
-(tagging standard, section 4.13): a container named after a Foundry project's ID → that project in `foundryProjects`;
-an explicit `usageMapping` line (exceptions, agent splits); a database `aip-<workloadid>` → that use case; a container
-`<workloadid>-<purpose>` → that use case; a container `shared-<purpose>` → shared by design. The use case rules apply
-only to use cases the report knows (with cost, or in the rules), so a container such as `app-logs` isn't guessed.
+used or not. For each database and container, the report sums the hourly `ProvisionedThroughput` (manual containers at
+the RU/s set, autoscale ones at the highest RU/s scaled to, never below 10% of their maximum) and weights autoscale
+containers by 1.5, the autoscale rate; if that can't be read, it falls back to request units consumed, with a note.
 
-**The report decides from conditions, on every run, not from switches.** The shared resources it measures are those
-tagged `workloadid = platform-shared` and `chargebackmodel = shared-consumption` in its environment (the `USAGE_*`
-lists are optional overrides), so a new shared resource, correctly tagged, is measured from the next report. Each one
-uses the best basis available, and each fallback is noted with its reason:
+`usageMapping` in `api/rules.json` maps usage keys (container, index, source resource ID) to use cases and agents
+(case-insensitive "contains"; the first match wins, so specific entries go first). Map an index or container there only
+as an exception; the lasting fix is the name.
 
-| Service | Basis, in order of preference |
-|---|---|
-| Cosmos DB | Billed throughput (needs Monitoring Reader); else request units consumed |
-| AI Search | Index size (needs Search Service Contributor on the service and a private route); else queries per index (needs its logs in the workspace); else the agreed rule |
-| Foundry agent storage | Resolved to the project through the shared Foundry account found from the tags |
+**The report decides from conditions, on every run, not from switches.** A new shared resource, correctly tagged, is
+measured from the next report, with the best basis available; each fallback is noted with its reason. If usage
+collection fails, the report still runs: the platform keeps the cost that needs usage that month, and the email says
+so in one line.
 
-Indexes, containers or projects not named by the tagging standard (section 4.13) are called out; their share is split by
-the agreed rule. `sharedByDesign` (`api/rules.json`) remains for a shared resource that should be split by the rule on
-purpose; it's empty today.
+### What the workbook shows
+
+Summary (statement, key figures, chart), By service, By agent, By environment, By cost centre, Shared platform,
+Shared chargeback (charged by usage and kept by the platform, each resource with its basis or reason), **Awaiting
+mapping** (its own sheet), Tag compliance (missing tags, and the findings against the tagging standard) and **Notes**:
+the data source, **"Where the cost went"** as a table and a chart, then only **Warnings** (data and collection) and
+**Policy** (what the platform keeps, what awaits mapping, what's charged to no one).
+
+### The email
+
+For business stakeholders: one page, plain words, each figure once. It opens with "Dear all," and a line saying the
+workbook is attached, and closes with "Thanks and Regards, DT AI Platform Team" (`REPORT_GREETING`, `REPORT_SIGN_OFF`).
+Between them: a header with the month and **Matches the Azure bill** (green, or red if the figures don't); four headline
+figures (total cost, charged to use cases, held by the platform, not yet assigned); then two columns: **cost by use
+case** beside **daily cost** (a column chart and the daily average), and **what the money is spent on** (the top three
+services, in plain words such as "AI models") beside **points to note** (at most three, in plain words: figures that
+don't match the bill or usage that couldn't be measured first, then cost not yet assigned or without an environment when
+it's 2% or more). No resource, tag or sheet names: every detail is in the attached workbook. The charts are tables of
+coloured cells, with no images; a plain-text version carries the same content.
 
 ### Call-outs: tags and policy
 
-The report calls out, and never fixes, anything wrong in the tags or worth knowing about the policy. The Notes sheet
-lists it in sections: **Warnings** (data and collection), **Tag findings**, **Policy**, **Open decisions** and **Not
-checked by this report**; the email counts them.
+The report calls out, and never fixes, anything wrong in the tags. **Tag findings** (on Tag compliance) are checked
+against the tagging standard, whose allowed values `tagStandard` in `api/rules.json` carries, with the standard's
+section numbers: values outside the lists (including environments such as `qa`), upper-case values, unregistered use
+cases and agents, platform resources without the platform cost centre (5.1), tags that contradict each other, a missing,
+malformed or past `expirydate`, `owner` or `managedby` in the wrong form, a use case with more than one cost centre,
+partly tagged resources (with the dates), and use cases charged only through usage. Resources without an environment
+whose parent or resource group points to this report's environment are named. Update `tagStandard` when the standard
+changes. Decisions are tracked in the FinOps decision log, not in the report.
 
-- **Tag findings** are checked against the AI Platform Resource Tagging Standard, whose allowed values `tagStandard` in
-  `api/rules.json` carries, with the standard's section numbers: values outside the lists (including environments such
-  as `qa`, which the standard doesn't list), upper-case values, unregistered use cases and agents, platform resources
-  without the platform cost centre (5.1), tags that contradict each other (`sharedresource`, `chargebackmodel` on a use
-  case, an environment tag against the name), a missing, malformed or past `expirydate`, and `owner` or `managedby` in
-  the wrong form. Resources without an environment whose parent or resource group points to this report's environment
-  are named. Update `tagStandard` when the standard changes.
-- **Policy** shows the effect of the rules: what each use case pays through the agreed rule for shared resources where
-  it has no measured usage, and cost charged to no one (unattributed, or with no environment).
-- **Open decisions** come from `openDecisions` in `api/rules.json` (decision and owner), reviewed like any rule change.
+### Definitions
 
-Usage keys (container, index, source resource ID) map to use cases with `usageMapping` in `api/rules.json`
-(case-insensitive "contains"; the first match wins, so specific entries go first):
+- **Direct cost**: cost of resources tagged with the use case's workloadid, plus model usage on the shared Foundry
+  resource carrying the use case's project tag.
+- **Shared pool**: cost of platform-shared resources tagged `chargebackmodel = shared-consumption`; charged to use cases by
+  measured usage, kept by the platform where usage per consumer isn't recorded, or awaiting mapping.
+- **Platform baseline**: cost of platform-shared resources tagged `chargebackmodel = platform-baseline`, kept by the platform.
+- **Unattributed**: cost of resources without a valid workloadid tag (see Tag compliance).
+- **Foundry attribution**: Foundry tags model usage with `project` (and `agent.name` for agent requests, from November
+  2026) for models sold by Azure, including Azure OpenAI. The project tag is a preview feature; partner models aren't
+  attributed to projects and are kept by the platform.
+- **Tagging standard**: AI Platform Resource Tagging Standard v1.0 (wiki 8.1).
+- **Rounding**: amounts are rounded to the cent. Every total is the sum of the amounts shown, and each amount is within a
+  cent of its exact value (largest-remainder rounding).
 
-- `acc-cae` and `acc-trc` (containers in database `aip-acc`) go to ACC and its agents; `acc-` to ACC; `tst-` to the
-  test use case.
-- Foundry's own agent storage (database `enterprise_memory`) has containers named after each **Foundry project's ID**.
-  Add one entry per project when a use case is onboarded, for example
-  `{"contains": "<project id>", "workloadid": "acc"}`. Until then, that usage is split by the agreed rule and the
-  workbook warns with the percentage.
+### Not checked by this report
 
-If collection fails, the report still runs, with the agreed rule and a warning.
+- Tags on resource groups, and whether they reach the resources: the export carries each resource's own tags only.
+- Resources with no cost in the period: they aren't in the export.
+- Tags as they are today: the report uses each day's tags, as the export records them.
+- Use cases' cost-centre codes against the use-case register: the codes aren't in rules.json.
+- Who uses a shared resource where usage isn't measured: that cost is kept by the platform, with the reason.
+- Costs outside this subscription's Cost Management export.
 
 ## Working in the client's VS Code
 
 Open the folder and accept the recommended extensions (`.vscode/extensions.json`). Run `uv sync --group test
 --system-certs` (it creates `.venv` with Python 3.11), select `.venv` as the interpreter, and run the tests from the
-Testing panel (pytest). Optionally, `uv run pre-commit install` runs the code checks on every commit. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
+Testing panel (pytest). `uv run pre-commit run --all-files` runs the pipeline's code checks; `uv run pre-commit
+install` runs them on every commit. GitHub Copilot follows `.github/copilot-instructions.md`. Keep client values
 (subscription IDs, recipients, mail server details) out of the repository, and work through pull requests.

@@ -2,19 +2,16 @@
 share, so the statement sums to the export total (the workbook checks it with a formula on the rounded figures)."""
 
 import io
-import json
 import math
 import random
 import re
-import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
 import _paths  # noqa: F401
+import recalc
 from chargeback.config import Rules
 from chargeback.engine import build_report
 from chargeback.environments import split
@@ -22,7 +19,6 @@ from chargeback.focus import CostRow
 from report import workbook
 
 RULES = Rules.load(Path(__file__).resolve().parents[1] / "api" / "rules.json")
-RECALC = Path("/mnt/skills/public/xlsx/scripts/recalc.py")
 TAGS = {
     "platform": "aip",
     "owner": "x@infineum.com",
@@ -67,8 +63,8 @@ def shown_total(rep):
     others = (
         t["platformBaseline"],
         t["unattributed"],
-        t["unallocatedShared"],
-        t.get("keptByPlatform", 0.0),
+        t["keptByPlatform"],
+        t["awaitingMapping"],
     )
     return round(
         sum(s["direct"] + s["sharedShare"] for s in rep["statement"]) + sum(others), 2
@@ -76,9 +72,15 @@ def shown_total(rep):
 
 
 class ThirdsCannotRoundExactly(unittest.TestCase):
-    """100 split three ways is 33.333…: rounded one by one, 33.33 x 3 = 99.99."""
+    """100 split three ways is 33.333…: rounded one by one, 33.33 x 3 = 99.99. (Three use cases with equal measured usage.)"""
 
     def report(self):
+        usage = {
+            "shared-thing": {
+                "signal": "measured units",
+                "units": {"aa-data": 1, "bb-data": 1, "cc-data": 1},
+            }
+        }
         return build_report(
             [
                 row(10, "a", workloadid="aa"),
@@ -88,7 +90,7 @@ class ThirdsCannotRoundExactly(unittest.TestCase):
             ],
             RULES,
             "2026-12",
-            {},
+            usage,
         )
 
     def test_the_shares_add_up_to_the_shared_cost(self):
@@ -140,8 +142,8 @@ class AnyCostsAddUpExactly(unittest.TestCase):
                     round(pool, 2),
                     round(
                         rep["totals"]["sharedPool"]
-                        - rep["totals"]["unallocatedShared"]
-                        - rep["totals"].get("keptByPlatform", 0.0),
+                        - rep["totals"]["keptByPlatform"]
+                        - rep["totals"]["awaitingMapping"],
                         2,
                     ),
                 )
@@ -235,22 +237,14 @@ class WorkbookShowsIt(unittest.TestCase):
         )  # 0-based
         self.assertGreater(chart_row, last_line)
 
-    @unittest.skipUnless(
-        RECALC.exists() and shutil.which("soffice"),
-        "LibreOffice recalculation not available",
-    )
+    @unittest.skipUnless(recalc.AVAILABLE, "LibreOffice not installed")
     def test_excel_formula_says_it_reconciles(self):
         _, content = self.build()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "r.xlsx")
             path.write_bytes(content)
-            out = subprocess.run(
-                [sys.executable, str(RECALC), str(path), "60"],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            self.assertEqual(json.loads(out.stdout)["total_errors"], 0)
+            path, errors = recalc.recalculate(path, Path(tmp, "recalculated"))
+            self.assertEqual(errors, [])
             import openpyxl
 
             ws = openpyxl.load_workbook(path, data_only=True)["Summary"]

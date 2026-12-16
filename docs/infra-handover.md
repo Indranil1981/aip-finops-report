@@ -184,8 +184,9 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | `REPORT_CC`, `REPORT_BCC` | none | Copies, filtered to the allowed domains; Bcc addresses stay hidden |
 | `REPORT_REPLY_TO` | none | Where replies go (in the allowed domains) |
 | `REPORT_SUBJECT_TEMPLATE` | `{prefix}: {period_label}{month_to_date}` | The whole subject; placeholders `{prefix}`, `{period}`, `{period_label}`, `{month_to_date}`, `{total}`, `{currency}` |
-| `REPORT_INTRO`, `REPORT_FOOTER` | none; an automatic-email line | Text before the summary, and the closing line |
-| `REPORT_MAX_NOTES` | `10` | How many notes the email lists |
+| `REPORT_GREETING`, `REPORT_SIGN_OFF` | `Dear all,`; `Thanks and Regards,\nDT AI Platform Team` | The email's first line, and its closing lines (`\n`: a new line) |
+| `REPORT_INTRO`, `REPORT_FOOTER` | none; an automatic-email line | Text before the dashboard, and the last small line |
+| `REPORT_MAX_NOTES` | `10` | A cap on the email's Attention lines (never more than three; 0: none) |
 | `REPORT_ATTACH_WORKBOOK`, `REPORT_MAX_ATTACHMENT_MB` | `true`, `10` | Whether, and up to what size, the workbook is attached |
 | `REPORT_SEND_WHEN_NOT_RECONCILED` | `true` | `false` holds back a report that doesn't reconcile, and raises the alert instead |
 | `SMTP_TIMEOUT_SECONDS`, `SMTP_RETRIES`, `SMTP_RETRY_DELAY_SECONDS` | `30`, `2`, `5` | Patience and automatic retries for temporary mail-server errors |
