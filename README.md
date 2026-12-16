@@ -82,10 +82,11 @@ Commit all three files. The pipeline fails if `api/requirements.txt` no longer m
 
 ## CI/CD in Azure DevOps
 
-`devops/pipelines/finops/test-finops.yml` runs on every pull request (through the build validation policy on `main`),
-and weekly on `main`: the static analysis (the pre-commit hooks, ruff included), the tests with coverage, and GitHub
-Advanced Security (CodeQL and dependency scanning) with a gate that fails on open High or Critical dependency
-vulnerabilities. `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: static analysis and
+`devops/pipelines/finops/test-finops.yml` runs on every pull request (through the build validation policy on `main`):
+the static analysis (the pre-commit hooks, ruff included) and the tests with coverage.
+`devops/pipelines/finops/cve-scan-finops.yml` is a separate weekly scan of `main` for new CVE findings: GitHub Advanced
+Security (CodeQL and dependency scanning) with a gate that fails on open High or Critical dependency vulnerabilities.
+`devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: static analysis and
 tests, builds the package once, and releases that same package to DEV, then QA, then PROD, each after its
 environment's approval, checking each Function App answers. QA, PROD and the security gate in this pipeline switch on
 in `finops-config.yml` (see `docs/pipeline.md`). The tests run on a Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network

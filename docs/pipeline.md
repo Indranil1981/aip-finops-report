@@ -8,7 +8,8 @@ devops/pipelines/
 ├── finops/
 │   ├── finops-config.yml       settings (agent pool, service connection, names); none are secrets
 │   ├── deploy-finops-dev.yml   the release pipeline (on merge into main): checks, one build, then DEV, QA, PROD
-│   └── test-finops.yml         pull request validation: static analysis, tests, security scan
+│   ├── test-finops.yml         pull request validation: static analysis and tests
+│   └── cve-scan-finops.yml     weekly scan of main for new CVE findings: security scan and gate
 ├── templates/
 │   ├── static-analysis-template.yml stage: the pre-commit hooks, ruff included (Microsoft-hosted ubuntu-latest)
 │   ├── test-template.yml       stage: run the automated tests (Microsoft-hosted ubuntu-latest)
@@ -22,8 +23,8 @@ devops/pipelines/
 
 | When | Pipeline | Stages |
 |---|---|---|
-| A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Static Analysis, then Test; alongside them Security scan, then Security gating |
-| Weekly, Sunday 00:00 UTC, on `main` | `test-finops.yml` (schedule) | The same: finds new vulnerabilities in unchanged dependencies |
+| A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Static Analysis, then Test |
+| Weekly, Sunday 00:00 UTC, on `main` | `cve-scan-finops.yml` (schedule only) | Security scan, then Security gating: finds new CVE findings in unchanged dependencies, even when nothing changed |
 | A merge into `main` | `deploy-finops-dev.yml` (the pipeline `aip-finops-report-dev`) | Static Analysis, Test (and Security scan with its gate, once switched on), Build once, then Release to DEV, Release to QA, Release to PROD, each after its environment's approval. Each release publishes the same package to that environment's Function App and checks `GET /api/health`. Every release runs only from `main`; QA and PROD are in the pipeline once switched on (below) |
 
 ## Static analysis, tests and security
@@ -36,7 +37,7 @@ All on a Microsoft-hosted agent (`ubuntu-latest`), with Python 3.11 as in Azure;
 | Static Analysis | The pre-commit hooks in `.pre-commit-config.yaml`, as in `aip-acc-tender-response`, over every file: YAML and JSON syntax, a single final line break, no trailing whitespace, no merge conflict markers, and ruff lint and formatting with the rules in `pyproject.toml`. ruff and pre-commit are the versions in `uv.lock`; the standard hooks are fetched at the pinned revision. A hook that finds a problem or would change a file fails the stage, and the tests don't run. Locally: `uv run pre-commit run --all-files` |
 | Test | `api/requirements.txt` matches `uv.lock` (`scripts/export-requirements.sh --check`); then pytest, with line and branch coverage of at least 80%. Test results and coverage are published on the run |
 | Security scan | GitHub Advanced Security: CodeQL (the code) and dependency scanning (`api/requirements.txt`) |
-| Security gating | Fails if open alerts on the branch match the policy in `scripts/security-gating.ps1` (the platform's script): dependency vulnerabilities rated High or Critical; code alerts rated Critical, High, Medium or Error; secrets. Runs on every pull request and weekly; in the release pipeline once `SECURITY_GATE_ENABLED` is `'true'`, and then the package is built only after it passes |
+| Security gating | Fails if open alerts on the branch match the policy in `scripts/security-gating.ps1` (the platform's script): dependency vulnerabilities rated High or Critical; code alerts rated Critical, High, Medium or Error; secrets. Runs weekly on `main` (`cve-scan-finops.yml`); in the release pipeline once `SECURITY_GATE_ENABLED` is `'true'`, and then the package is built only after it passes |
 
 The release pipeline starts with the Static Analysis and Test stages, as `aip-acc-tender-response` does, so nothing is
 released without passing code checks and tests.
@@ -69,7 +70,7 @@ released without passing code checks and tests.
 | Service connection | `SP-AZ-AIP-FINOPS-DEV` (the custom publishing role on `RG-AZEU-AIP-FINOPS-DEV`, plus Reader) |
 | Agent pool | `POOL-AIP-DEV`, authorised for the release pipeline (the first run may ask for permission) |
 | Environment | `DEV` (existing), with its approval check, authorised for `deploy-finops-dev.yml` |
-| Pipelines | Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file: `/devops/pipelines/finops/deploy-finops-dev.yml` (exists: `aip-finops-report-dev`); again for `/devops/pipelines/finops/test-finops.yml` |
+| Pipelines | Pipelines > New pipeline > Azure Repos Git > `aip-finops-report` > Existing Azure Pipelines YAML file: `/devops/pipelines/finops/deploy-finops-dev.yml` (exists: `aip-finops-report-dev`); again for `/devops/pipelines/finops/test-finops.yml` (the pull request check) and for `/devops/pipelines/finops/cve-scan-finops.yml` (the weekly CVE scan; its schedule runs from `main`) |
 | Branch policy | Repos > Branches > `main` > Branch policies: **Build validation** with the `test-finops.yml` pipeline, required, and **Require a minimum number of reviewers** (at least one) |
 | Advanced Security | Project settings > Repositories > `aip-finops-report` > Settings: the **Code Security** plan on (dependency and CodeQL alerts; the security scan needs it). The Secret Protection plan is a separate, billed choice |
 | Security gating access | `SP-AZ-AIP-FINOPS-DEV` (the DEV service connection's identity) added to the project with the repository permission **Advanced Security: View alerts**. The gate reads the open alerts with it: Microsoft is withdrawing build service identities' access to these alerts and recommends a service principal |
@@ -98,7 +99,7 @@ an environment.
 
 | Switch | While `'false'` (as shipped) | Set to `'true'` (through a pull request) once |
 |---|---|---|
-| `SECURITY_GATE_ENABLED` | The release pipeline has no security stages (pull requests and the weekly run still have them) | `SP-AZ-AIP-FINOPS-DEV` has **Advanced Security: View alerts** on the repository |
+| `SECURITY_GATE_ENABLED` | The release pipeline has no security stages (the weekly CVE scan, `cve-scan-finops.yml`, still runs them) | `SP-AZ-AIP-FINOPS-DEV` has **Advanced Security: View alerts** on the repository |
 | `QA_RELEASE_ENABLED` | The pipeline ends after Release to DEV | The QA resources exist, the `QA` environment has its checks, and `deployment-template.yml` has the stage parameters (below) |
 | `PROD_RELEASE_ENABLED` | No PROD stage (it also needs QA switched on: PROD always follows QA) | The PROD resources exist and the `PROD` environment has its checks |
 

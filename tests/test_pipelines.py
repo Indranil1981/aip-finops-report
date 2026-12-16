@@ -30,6 +30,7 @@ class PipelineFiles(unittest.TestCase):
             "finops/finops-config.yml",
             "finops/deploy-finops-dev.yml",
             "finops/test-finops.yml",
+            "finops/cve-scan-finops.yml",
             "templates/static-analysis-template.yml",
             "templates/test-template.yml",
             "templates/build-template.yml",
@@ -242,22 +243,33 @@ class PipelineFiles(unittest.TestCase):
         )  # the hooks never change it
         self.assertNotRegex("api/certs/README.md", config["exclude"])
 
-    def test_pull_requests_and_a_weekly_run_get_the_security_scan_and_gate(self):
+    def test_pull_requests_run_the_static_analysis_and_the_tests_only(self):
+        """The pull request check (branch policy build validation) and the weekly CVE scan are separate pipelines."""
         pr = self.load(PIPES / "finops" / "test-finops.yml")
-        stages = [s["template"] for s in pr["stages"]]
         self.assertEqual(
-            stages,
+            [s["template"] for s in pr["stages"]],
             [
                 "../templates/static-analysis-template.yml",
                 "../templates/test-template.yml",
-                "../templates/security-scan-template.yml",
             ],
         )
-        schedule = pr["schedules"][0]
+        self.assertNotIn("schedules", pr)  # no weekly run here
+        self.assertEqual(pr["trigger"], "none")  # pull requests: the branch policy
+
+    def test_a_weekly_scan_of_main_looks_for_new_cve_findings_only(self):
+        scan = self.load(PIPES / "finops" / "cve-scan-finops.yml")
+        self.assertEqual(
+            [s["template"] for s in scan["stages"]],
+            ["../templates/security-scan-template.yml"],
+        )
+        [schedule] = scan["schedules"]
         self.assertEqual(
             (schedule["cron"], schedule["branches"]["include"], schedule["always"]),
             ("0 0 * * 0", ["main"], True),
-        )
+        )  # weekly, even when nothing changed
+        self.assertEqual(
+            (scan["trigger"], scan["pr"]), ("none", "none")
+        )  # never on a push or a pull request
         sec = (PIPES / "templates" / "security-scan-template.yml").read_text()
         for task in (
             "AdvancedSecurity-Codeql-Init@1",

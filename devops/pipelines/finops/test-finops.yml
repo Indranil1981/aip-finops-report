@@ -1,17 +1,7 @@
-# Pull request validation for the FinOps report: the static analysis, the tests and the security scan with its gate.
-# On Azure Repos, pull requests run this pipeline through the branch policy's build validation on main
-# (YAML pr: triggers are ignored there). It also runs weekly on main, so new vulnerabilities in unchanged
-# dependencies are found even without a change.
+# Pull request validation for the FinOps report: the static analysis and the tests. On Azure Repos, pull requests run
+# this pipeline through the branch policy's build validation on main (YAML pr: triggers are ignored there).
+# The weekly scan for new CVE findings is a separate pipeline (cve-scan-finops.yml).
 trigger: none
-
-schedules:
-  - cron: '0 0 * * 0'
-    displayName: Weekly scan of main, Sunday midnight (UTC)
-    branches:
-      include:
-        - main
-    always: true
-    batch: false
 
 variables:
   - template: finops-config.yml
@@ -24,7 +14,3 @@ stages:
   - template: ../templates/test-template.yml
     parameters:
       PYTHON_VERSION: $(PYTHON_VERSION)
-
-  - template: ../templates/security-scan-template.yml
-    parameters:
-      ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)

@@ -5,7 +5,7 @@ variables:
   # Security gate in the release pipeline: a High or Critical CVE (and the other alerts the policy in
   # scripts/security-gating.ps1 blocks) stops the run before the package is built. Switched off until
   # SP-AZ-AIP-FINOPS-DEV has "Advanced Security: View alerts" on the repository (docs/pipeline.md); then
-  # set to 'true' through a pull request. Pull requests and the weekly run on main always run it (test-finops.yml).
+  # set to 'true' through a pull request. The weekly scan of main always runs it (cve-scan-finops.yml).
   SECURITY_GATE_ENABLED: 'false'
 
 

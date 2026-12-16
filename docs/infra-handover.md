@@ -214,7 +214,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | Agent pool | `POOL-AIP-DEV` (self-hosted, inside the network), as the AI Platform's other pipelines | The Function App rejects public traffic, so only in-network agents can publish to it |
 | Service connection | `SP-AZ-AIP-ACC-DEV` with **Website Contributor** on `func-azeu-aip-finops-dev` added, or a FinOps-only connection (to decide) | The pipeline publishes the code, with no stored secret |
 | Environment | `DEV` (existing), with its approval check | Nothing reaches DEV without approval |
-| Pipelines | `devops/pipelines/finops/deploy-finops-dev.yml` (release) and `devops/pipelines/finops/test-finops.yml` (pull request tests) | Settings are in `devops/pipelines/finops/finops-config.yml`; no variable group needed |
+| Pipelines | `devops/pipelines/finops/deploy-finops-dev.yml` (release), `devops/pipelines/finops/test-finops.yml` (pull request check: static analysis and tests) and `devops/pipelines/finops/cve-scan-finops.yml` (weekly scan of main for new CVE findings) | Settings are in `devops/pipelines/finops/finops-config.yml`; no variable group needed |
 | Branch policy | `test-finops.yml` as a required build validation on `main` | Every pull request runs the tests |
 
 ### 12. Access for the POC team

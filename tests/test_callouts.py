@@ -124,10 +124,17 @@ class TagValuesAgainstTheStandard(unittest.TestCase):
         self.assertIn(
             "section 4.3:", one(lines, "Tag service = 'devops' isn't an allowed value")
         )
+        allowed = ", ".join(RULES.tag_standard["allowedValues"]["environment"])
         self.assertIn(
-            "section 4.4: sandbox, dev, test, preprod, prod",
+            f"section 4.4: {allowed}",
             one(lines, "Tag environment = 'development' isn't an allowed value"),
         )
+        self.assertEqual(
+            allowed, "dev, qa, prod"
+        )  # the platform's environments, nothing else
+        self.assertEqual(
+            RULES.tag_standard["expiryRequiredFor"]["environment"], []
+        )  # no sandbox, so no sandbox rule
 
     def test_upper_case_values(self):
         self.assertIn(
@@ -253,11 +260,14 @@ class EnvironmentCallOuts(unittest.TestCase):
         them. A value that is none of DEV, QA and PROD belongs to no report, so it is called out."""
         lines = _environment_findings("dev", self.SUMMARY, RULES)
         self.assertFalse([x for x in lines if "'qa'" in x or "'prod'" in x])
-        self.assertTrue(
-            any(
-                x.startswith("This report's environment 'qa'")
-                for x in _environment_findings("qa", self.SUMMARY, RULES)
-            )
+        self.assertFalse(
+            [
+                x
+                for x in _environment_findings(
+                    "qa", self.SUMMARY, RULES
+                )  # qa is in the standard
+                if x.startswith("This report's environment")
+            ]
         )
         odd = dict(
             self.SUMMARY,
@@ -265,6 +275,21 @@ class EnvironmentCallOuts(unittest.TestCase):
         )
         self.assertTrue(
             any("'staging'" in x for x in _environment_findings("dev", odd, RULES))
+        )
+        # if the standard ever dropped an environment, that environment's report would say so
+        std = dict(
+            RULES.tag_standard,
+            allowedValues={
+                **RULES.tag_standard["allowedValues"],
+                "environment": ["dev", "prod"],
+            },
+        )
+        without_qa = replace(RULES, tag_standard=std)
+        self.assertTrue(
+            any(
+                x.startswith("This report's environment 'qa'")
+                for x in _environment_findings("qa", self.SUMMARY, without_qa)
+            )
         )
 
     def test_a_child_resource_that_looks_like_this_environment(self):
