@@ -24,16 +24,15 @@ class Build(unittest.TestCase):
             )  # newer run: must win
             sample.write(exports, "2026-10", days=31, run_id="run-oct")
 
-            rules = Rules.load(
-                Settings.rules_path
-            )  # the shipped rules.json, with the Foundry project mapping
+            rules = Rules.load(Settings.rules_path)  # the shipped rules.json
             built = run(
                 LocalStore(exports),
                 LocalStore(results),
                 Settings(months_to_build=2),
                 rules,
                 all_months=False,
-            )
+                usage=sample.projects_usage(False),
+            )  # the projects' own tags, as the collector reads them
             self.assertEqual(built, ["2026-10", "2026-11"])
 
             rep = json.loads((results / "2026-11" / "report.json").read_text())

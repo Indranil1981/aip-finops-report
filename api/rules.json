@@ -1,5 +1,5 @@
 {
-  "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). foundryProjects maps each Foundry project (one per use case, on the shared Foundry resource) to its workloadid. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is. usageMapping maps measured usage keys (Cosmos DB containers, AI Search indexes, source resource IDs) to use cases: the first rule whose text the key contains wins, so specific texts come first.",
+  "_comment": "Chargeback rules. Changes are reviewed in Git and recorded in the FinOps decision log (wiki 8.9, D-03). Which use case a Foundry project belongs to comes from the project's own tags (workloadid, agentid), read from Azure on each run: no list is kept here. foundryAgents maps Foundry agent names (the agent.name tag) to agentid values; unmapped names are shown as is. usageMapping maps measured usage keys (Cosmos DB containers, AI Search indexes, source resource IDs) to use cases: the first rule whose text the key contains wins, so specific texts come first.",
   "costColumn": "EffectiveCost",
   "mandatoryTags": [
     "platform",
@@ -15,10 +15,6 @@
     "sharedresource"
   ],
   "foundryProjectTag": "project",
-  "foundryProjects": {
-    "proj-azeu-aip-acc-dev": "acc",
-    "proj-azeu-aip-shd-dev": "shared"
-  },
   "foundryAgentTag": "agent.name",
   "foundryAgents": {},
   "usageMapping": [

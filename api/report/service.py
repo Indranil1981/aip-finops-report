@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from chargeback import environments
-from chargeback.build import latest_run_per_period, load_rows
+from chargeback.build import latest_run_per_period, read_export
 from chargeback.config import Rules, Settings
 from chargeback.engine import build_report, finding, platform_environment_fix
 
@@ -31,14 +31,14 @@ class ReportResult:
     report: dict
 
 
-def with_discovered(settings: Settings, rows) -> Settings:
+def with_discovered(settings: Settings, rows, project_tag: str = "project") -> Settings:
     """The settings with the shared resources to measure found from the cost data (tagged platform-shared and
     shared-consumption, in this environment), wherever a USAGE_* list isn't set: a set list is an explicit override."""
     from dataclasses import replace
 
     from chargeback.usage import discover_shared
 
-    found, changes = discover_shared(rows), {}
+    found, changes = discover_shared(rows, project_tag), {}
     if not settings.usage_cosmos_account_ids:
         changes["usage_cosmos_account_ids"] = tuple(found["cosmos"])
     if not settings.usage_search_services:
@@ -110,6 +110,70 @@ def _environment_findings(env: str, summary: dict, rules) -> list:
     if len(likely) > 10:
         out.append(
             f"{len(likely) - 10} more resource(s) without an environment tag look like {label} in the same way."
+        )
+    return out
+
+
+def _export_warnings(check: dict) -> list:
+    """The export check's problems, in full, for the Notes sheet's Warnings."""
+    out = []
+    manifest = check.get("manifest")
+    if manifest and manifest.get("unreadable"):
+        out.append(
+            "Export check: the export run's manifest couldn't be read, so the report can't confirm it read the "
+            "whole export."
+        )
+    elif check.get("complete") is False:
+        missing = manifest.get("missingFiles") or []
+        out.append(
+            f"Export check: {check['rowsRead']:,} rows were read, but the export run's manifest lists "
+            f"{manifest.get('rows') or 0:,}"
+            + (f"; file(s) not found: {', '.join(missing)}" if missing else "")
+            + ". The figures may be incomplete."
+        )
+    bad = check.get("unreadableCosts") or {}
+    if bad.get("rows"):
+        out.append(
+            f"Export check: {bad['rows']} cost value(s) in the export aren't numbers (for example "
+            f"{', '.join(repr(x) for x in bad.get('examples', []))}) and were counted as 0."
+        )
+    none = check.get("noPeriod") or {}
+    if none.get("rows"):
+        out.append(
+            f"Export check: {none['rows']} row(s) have no charge period ({none['cost']:,.2f}), so they belong to no "
+            "month and aren't in this report."
+        )
+    return out
+
+
+def _export_attention(check: dict) -> list:
+    """The export check's problems in plain words, for the email's points to note."""
+    out = []
+    if check.get("complete") is False or (check.get("manifest") or {}).get(
+        "unreadable"
+    ):
+        out.append(
+            {
+                "severity": "critical",
+                "amount": 0.0,
+                "text": "The cost data wasn't read completely, so these figures may not match the Azure bill.",
+            }
+        )
+    if (check.get("unreadableCosts") or {}).get("rows"):
+        out.append(
+            {
+                "severity": "critical",
+                "amount": 0.0,
+                "text": "Some cost lines couldn't be read, so these figures may be too low.",
+            }
+        )
+    if (check.get("noPeriod") or {}).get("rows"):
+        out.append(
+            {
+                "severity": "high",
+                "amount": check["noPeriod"]["cost"],
+                "text": "Some cost lines have no date, so they aren't counted in any month.",
+            }
         )
     return out
 
@@ -210,7 +274,9 @@ def generate(
         raise NoData(f"No Cost Management export data for {period}.")
     folder, blobs = runs[period]
     with _export_files(period):
-        rows = load_rows(store, blobs, rules, period, settings.subscription_ids)
+        rows, export_check = read_export(
+            store, folder, blobs, rules, period, settings.subscription_ids
+        )
     env_summary, env_notes, env_findings, env_policy, env_rows = None, [], [], [], []
     if (
         settings.report_environment
@@ -238,7 +304,9 @@ def generate(
     notes = []
     if usage is None and usage_collector is not None:
         try:
-            usage, notes = usage_collector(with_discovered(settings, rows), period)
+            usage, notes = usage_collector(
+                with_discovered(settings, rows, rules.foundry_project_tag), period
+            )
         except Exception as exc:  # the report still runs; the platform keeps what needs usage; details go to the log
             from chargeback.usage import short_reason
 
@@ -268,6 +336,10 @@ def generate(
     rep["attention"] = rep.get("attention", []) + _service_attention(notes, env_summary)
     rep["environment"] = env_summary
     rep["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
+    rep["exportCheck"] = export_check
+    rep["exportComplete"] = export_check["complete"]
+    rep["warnings"].extend(_export_warnings(export_check))
+    rep["attention"] = rep.get("attention", []) + _export_attention(export_check)
     partial = periods.is_partial(period, today)
     label = periods.label(period)
     content = workbook.build(rep, label, partial)
@@ -429,7 +501,7 @@ def send(
     result = generate(
         exports_store, settings, rules, spec, today, usage_collector=usage_collector
     )
-    if not result.report["reconciles"] and not mail.send_when_not_reconciled:
+    if not mailer.matches_bill(result.report) and not mail.send_when_not_reconciled:
         raise NotReconciled(
             f"The {result.period_label} statement does not reconcile with the Azure bill; "
             "nothing was sent (REPORT_SEND_WHEN_NOT_RECONCILED is false)."

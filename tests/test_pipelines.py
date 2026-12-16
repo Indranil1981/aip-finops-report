@@ -752,13 +752,27 @@ class ReleasePipeline(unittest.TestCase):
             stage["condition"], f"refs/heads/{branch}", {}, previous_succeeded
         )
 
+    def test_dev_releases_only_from_main(self):
+        """Every release, DEV included, only from main: a branch runs the checks and the build, never a release."""
+        stage = self.stages()["Release"]
+        for branch, releases in (
+            ("main", True),
+            ("feature/pipeline-trigger-and-test-deps", False),
+            ("feature/other", False),
+        ):
+            self.assertEqual(
+                evaluate(stage["condition"], f"refs/heads/{branch}", {}, True),
+                releases,
+                branch,
+            )
+        self.assertFalse(
+            evaluate(stage["condition"], "refs/heads/main", {}, False)
+        )  # only after Build succeeded
+
     def test_which_branches_may_release(self):
         self.need_three_releases()
         self.assertTrue(self.runs("Release", "main"))
-        self.assertTrue(
-            self.runs("Release", "feature/pipeline-trigger-and-test-deps")
-        )  # temporary, for testing
-        self.assertFalse(self.runs("Release", "feature/other"))
+        self.assertFalse(self.runs("Release", "feature/pipeline-trigger-and-test-deps"))
         for name in ("Release_QA", "Release_PROD"):
             self.assertTrue(self.runs(name, "main"), name)
             self.assertFalse(

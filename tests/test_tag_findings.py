@@ -488,7 +488,7 @@ class TheTwoSheets(unittest.TestCase):
                 usage = (
                     factories.demo_usage(case["second_use_case"])
                     if case["measured_usage"]
-                    else {}
+                    else factories.projects_usage(case["second_use_case"])
                 )
                 for env in ("", "dev"):
                     res = service.generate(

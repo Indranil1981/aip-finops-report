@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+from datetime import date
 from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
@@ -360,6 +361,61 @@ def method_text(r: dict) -> str:
     return r.get("method", "")
 
 
+def dates_covered(rep: dict, partial: bool) -> str:
+    """ "dates covered: 1 Dec 2026 to 15 Dec 2026", from the export's own days, so the report can be compared with Cost
+    analysis for exactly the same dates. Month to date, the last day may still be incomplete: Cost Management takes up to
+    a day to complete it. "" when the export gives no days."""
+    days = sorted(d["day"] for d in rep.get("daily") or [] if d.get("day"))
+    if not days:
+        return ""
+
+    def text(iso):
+        d = date.fromisoformat(iso)
+        return f"{d.day} {d:%b %Y}"
+
+    return f"dates covered: {text(days[0])} to {text(days[-1])}" + (
+        " (the last day may still be incomplete)" if partial else ""
+    )
+
+
+def export_check_text(rep: dict) -> str:
+    """One line: whether the report read the whole export run (against its manifest), and the files' total in both cost
+    columns with how it splits, so anyone adding up the export can see exactly what matches what."""
+    c = rep.get("exportCheck")
+    if not c:
+        return ""
+    m = c.get("manifest")
+    if c.get("complete") is True:
+        head = f"Complete: all {m['files']} file(s) and {c['rowsRead']:,} rows listed in the export run's manifest were read."
+    elif c.get("complete") is False:
+        head = (
+            f"Incomplete: {c['rowsRead']:,} rows read, the manifest lists {m.get('rows') or 0:,}"
+            + (
+                f"; file(s) not found: {', '.join(m['missingFiles'])}"
+                if m.get("missingFiles")
+                else ""
+            )
+            + "."
+        )
+    else:
+        head = f"Not verified: the export run has no manifest; {c['rowsRead']:,} rows read."
+    parts = [
+        f"{label} {c[key]['cost']:,.2f}"
+        for key, label in (
+            ("otherMonths", "other months"),
+            ("otherSubscriptions", "other subscriptions"),
+            ("noPeriod", "no charge period"),
+        )
+        if c[key]["rows"]
+    ]
+    return (
+        f"{head} The files' total: {c['costColumn']} {c['fileTotal']:,.2f} (used here), BilledCost "
+        f"{c['fileTotalBilled']:,.2f}"
+        + (f"; of which left out: {', '.join(parts)}" if parts else "")
+        + "."
+    )
+
+
 def build(rep: dict, period_label: str, partial: bool) -> bytes:
     wb = _Book()
     f = _Formats(wb)
@@ -371,10 +427,13 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
     ws.set_column(0, 0, 38)
     ws.set_column(1, 6, 16)
     ws.write(0, 0, "AI Platform chargeback report", f.title)
+    covered = dates_covered(rep, partial)
     ws.write(
         1,
         0,
-        period_label + (" (month to date: figures are not final)" if partial else ""),
+        period_label
+        + (" (month to date: figures are not final)" if partial else "")
+        + (f" · {covered}" if covered else ""),
         f.subtitle,
     )
     meta = [
@@ -904,6 +963,13 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
     )
     s.write(3, 0, "Cost rows used", f.label)
     s.write(3, 1, str(src.get("rows", "")), f.text)
+    s.write(4, 0, "Export check", f.label)
+    s.write(
+        4,
+        1,
+        export_check_text(rep),
+        f.warn if rep.get("exportComplete") is False else f.text,
+    )
     s.write(5, 0, "Where the cost went", f.label)
     where = {
         "Charged to use cases": "Summary; By service; Shared chargeback",

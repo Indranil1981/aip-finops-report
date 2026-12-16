@@ -8,7 +8,7 @@ import unittest
 import zipfile
 
 import _paths  # noqa: F401
-from chargeback.config import Rules
+from chargeback.config import PROJECTS_KEY, Rules
 from chargeback.engine import (
     DEFAULT_KEPT_REASON,
     FIXES,
@@ -135,7 +135,10 @@ class PrivateEndpointsFollowTheirResource(unittest.TestCase):
             extra = {"project": project} if project else {}
             return shared(cost, "aif-x", FOUNDRY, service="model-hosting", **extra)
 
-        rules = Rules(foundry_projects={"proj-acc": "acc", "proj-uc2": "uc2"})
+        tags = {
+            "proj-acc": {"workloadid": "acc"},
+            "proj-uc2": {"workloadid": "uc2"},
+        }  # each project's own tags
         rows = [
             res(30, "ca-acc", workloadid="acc"),
             res(10, "ca-uc2", workloadid="uc2"),
@@ -144,7 +147,13 @@ class PrivateEndpointsFollowTheirResource(unittest.TestCase):
             model(10),  # 10 with no project: kept
             shared(5, "pe-aif-x", "microsoft.network/privateendpoints"),
         ]
-        pe = rows_of(build_report(rows, rules, "2026-12", {}))["pe-aif-x"]
+        usage = {
+            PROJECTS_KEY: {
+                "signal": "Foundry projects and their tags",
+                "projects": tags,
+            }
+        }
+        pe = rows_of(build_report(rows, Rules(), "2026-12", usage))["pe-aif-x"]
         self.assertEqual(
             (alloc(pe), pe["keptByPlatform"]), ({"acc": 3.0, "uc2": 1.0}, 1.0)
         )  # 30 : 10 : 10
@@ -217,20 +226,28 @@ class KeptWithTheReason(unittest.TestCase):
             {s["workloadid"]: s["sharedShare"] for s in rep["statement"]}, {"acc": 0.0}
         )
 
-    def test_foundry_shared_project_and_usage_without_a_project(self):
-        rules = Rules(foundry_projects={"proj-shd": "shared"})
+    def test_foundry_usage_without_a_project_is_kept_and_a_platform_shared_project_awaits_mapping(
+        self,
+    ):
+        """Foundry records no project for Marketplace and other partner models: the platform keeps that, with the reason. A
+        project always belongs to one use case, so one tagged platform-shared isn't kept: it awaits mapping."""
+        usage = {
+            PROJECTS_KEY: {
+                "signal": "Foundry projects and their tags",
+                "projects": {"proj-shd": {"workloadid": "platform-shared"}},
+            }
+        }
         rows = [
             res(10, "ca-acc", workloadid="acc"),
             shared(3, "aif-x", FOUNDRY, project="proj-shd"),
             shared(2, "aif-x", FOUNDRY),
         ]
-        row = rows_of(build_report(rows, rules, "2026-12", {}))["aif-x"]
-        self.assertEqual(row["keptByPlatform"], 5.0)
-        self.assertIn(
-            "the shared Foundry project is used by all agents by design",
-            row["keptReason"],
-        )
+        rep = build_report(rows, Rules(), "2026-12", usage)
+        row = rows_of(rep)["aif-x"]
+        self.assertEqual(row["keptByPlatform"], 2.0)
         self.assertIn("Foundry records no project for this usage", row["keptReason"])
+        self.assertNotIn("by design", row["keptReason"])
+        self.assertEqual(rep["totals"]["awaitingMapping"], 3.0)
 
 
 class EachConsumerPaysItsOwnLogs(unittest.TestCase):

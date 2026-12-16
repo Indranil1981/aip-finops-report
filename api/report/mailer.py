@@ -311,6 +311,17 @@ def share_text(amount: float, total: float) -> str:
     return "<1%" if 0 < abs(pct) < 0.5 else f"{pct:.0f}%"
 
 
+def matches_bill(rep: dict) -> bool:
+    """Whether the figures match the Azure bill: the statement reconciles with the export read, the whole export run was
+    read (checked against its manifest, when it has one), and every cost in it could be read."""
+    check = rep.get("exportCheck") or {}
+    return (
+        bool(rep.get("reconciles"))
+        and rep.get("exportComplete") is not False
+        and not (check.get("unreadableCosts") or {}).get("rows")
+    )
+
+
 def attention(rep: dict, limit: int) -> list:
     """At most `limit` lines that matter, critical first, then the largest amounts."""
     order = {"critical": 0, "high": 1}
@@ -446,7 +457,7 @@ def build_message(
     cur = rep.get("currency", "")
     when = " (month to date)" if result.partial else ""
     total = t["total"] or 0.0
-    ok = rep["reconciles"]
+    ok = matches_bill(rep)  # the statement reconciles and the whole export was read
     matches = "Matches the Azure bill" if ok else "Doesn't match the Azure bill"
     notes = attention(rep, min(ATTENTION_LIMIT, settings.max_notes))
     use_cases = [

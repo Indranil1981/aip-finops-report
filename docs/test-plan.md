@@ -20,7 +20,7 @@ During the POC, `REPORT_PERIOD` is `month-to-date`: the previous month has no ta
 
 | # | Check | Passes when |
 |---|---|---|
-| 1 | Reconciliation | The Summary sheet says the statement reconciles with the export total |
+| 1 | Reconciliation | The Summary sheet says the statement reconciles with the export total, and the Notes sheet's Export check says "Complete": every file and row in the export run's manifest read, the files' total matching |
 | 2 | Model cost per use case | Cost analysis on the shared Foundry, grouped by the project tag, matches ACC's and `tst`'s model cost in the report |
 | 3 | Per agent | The By agent sheet shows TRC and CAE |
 | 4 | Split between use cases | The Shared chargeback sheet shows Method = measured for Cosmos DB and AI Search, with cost divided between ACC and `tst` |

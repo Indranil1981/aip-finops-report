@@ -70,16 +70,110 @@ def latest_run_per_period(store, prefix: str) -> dict:
 
 
 def load_rows(store, blobs, rules: Rules, period: str, subscription_ids: tuple) -> list:
+    return read_export(store, "", blobs, rules, period, subscription_ids)[0]
+
+
+def _amount(value) -> tuple[float, bool]:
+    """(amount, readable). An empty cost is 0 and readable; text that isn't a number is 0 and unreadable."""
+    if value in (None, ""):
+        return 0.0, True
+    try:
+        return float(value), True
+    except (TypeError, ValueError):
+        return 0.0, False
+
+
+def _manifest(store, folder: str) -> dict | None:
+    """The export run's manifest.json (Cost Management writes one with every run: the files of the run, and the rows
+    in each), or None if the run folder has none."""
+    if not folder:
+        return None
+    for blob in store.list(folder.rstrip("/") + "/"):
+        if posixpath.basename(blob.name).lower() in ("manifest.json", "_manifest.json"):
+            try:
+                return json.loads(store.read_bytes(blob.name).decode("utf-8-sig"))
+            except (ValueError, UnicodeDecodeError):
+                return {"unreadable": True}
+    return None
+
+
+def read_export(
+    store, folder: str, blobs, rules: Rules, period: str, subscription_ids: tuple
+) -> tuple[list, dict]:
+    """The month's cost rows from one export run, and an account of every row and cost in the run's files, so the
+    report can show it matches the export: the month's rows (the report), rows of other months, rows of other
+    subscriptions (AIP_SUBSCRIPTION_IDS) and rows with no charge period, which add up to the files' total; costs that
+    aren't numbers are counted, never dropped silently. The rows read are checked against the run's manifest: every
+    file it lists read, and its row count matched (complete: True, False, or None without a manifest)."""
     rows = []
+    parts = {
+        "otherMonths": [0, 0.0],
+        "otherSubscriptions": [0, 0.0],
+        "noPeriod": [0, 0.0],
+    }
+    read_files, rows_read, unreadable = [], 0, []
+    file_cost = file_billed = 0.0
     for b in sorted(blobs, key=lambda x: x.name):
+        read_files.append(posixpath.basename(b.name))
         for rec in read_records(b.name, store.read_bytes(b.name)):
+            rows_read += 1
+            cost, ok = _amount(rec.get(rules.cost_column))
+            billed, _ = _amount(rec.get("BilledCost"))
+            if not ok:
+                unreadable.append(str(rec.get(rules.cost_column)))
+            file_cost += cost
+            file_billed += billed
             row = to_row(rec, rules.cost_column)
-            if row is None or row.period != period:
+            if row is None:
+                part = parts["noPeriod"]
+            elif row.period != period:
+                part = parts["otherMonths"]
+            elif subscription_ids and row.subscription_id not in subscription_ids:
+                part = parts["otherSubscriptions"]
+            else:
+                rows.append(row)
                 continue
-            if subscription_ids and row.subscription_id not in subscription_ids:
-                continue
-            rows.append(row)
-    return rows
+            part[0] += 1
+            part[1] += cost
+    check = {
+        "files": read_files,
+        "rowsRead": rows_read,
+        "costColumn": rules.cost_column,
+        "fileTotal": round(file_cost, 2),
+        "fileTotalBilled": round(file_billed, 2),
+        **{k: {"rows": n, "cost": round(c, 2)} for k, (n, c) in parts.items()},
+        "unreadableCosts": {
+            "rows": len(unreadable),
+            "examples": sorted(set(unreadable))[:3],
+        },
+        "manifest": None,
+        "complete": None,
+    }
+    manifest = _manifest(store, folder)
+    if manifest is not None:
+        listed = [
+            posixpath.basename(str(x.get("blobName", "")).strip())
+            for x in manifest.get("blobs") or []
+        ]
+        expected = manifest.get("dataRowCount")
+        if expected is None and manifest.get("blobs"):
+            expected = sum(int(x.get("dataRowCount") or 0) for x in manifest["blobs"])
+        missing = sorted(set(listed) - set(read_files))
+        check["manifest"] = {
+            "files": len(listed),
+            "rows": expected,
+            "missingFiles": missing,
+            "unreadable": bool(manifest.get("unreadable")),
+        }
+        if manifest.get("unreadable"):
+            check["complete"] = False
+        elif (
+            expected is not None or listed
+        ):  # a manifest that says what the run holds: check against it
+            check["complete"] = (
+                not missing and expected is not None and int(expected) == rows_read
+            )
+    return rows, check
 
 
 def run(
@@ -88,8 +182,10 @@ def run(
     settings: Settings,
     rules: Rules,
     all_months: bool = False,
+    usage: dict | None = None,
 ) -> list[str]:
-    """Builds reports for the most recent months (or all months) and returns the months built."""
+    """Builds reports for the most recent months (or all months) and returns the months built. usage: measured usage
+    and the Foundry projects' tags, as the usage collector returns them (without them, project cost awaits mapping)."""
     runs = latest_run_per_period(exports_store, settings.exports_prefix)
     periods = sorted(runs)
     to_build = periods if all_months else periods[-settings.months_to_build :]
@@ -97,7 +193,7 @@ def run(
     for period in to_build:
         folder, blobs = runs[period]
         rows = load_rows(exports_store, blobs, rules, period, settings.subscription_ids)
-        report = build_report(rows, rules, period)
+        report = build_report(rows, rules, period, usage)
         report["source"] = {"run": folder, "files": len(blobs), "rows": len(rows)}
         results_store.write_text(f"{period}/report.json", json.dumps(report, indent=2))
         results_store.write_text(

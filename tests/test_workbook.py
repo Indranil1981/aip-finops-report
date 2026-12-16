@@ -1,4 +1,5 @@
 import io
+import random
 import tempfile
 import unittest
 from datetime import date
@@ -23,7 +24,8 @@ def make_result(days=30, today=date(2026, 12, 2)):
         Rules.load(Settings.rules_path),
         "previous-month",
         today,
-    )
+        usage=sample.projects_usage(False),
+    )  # the projects' own tags, as the collector reads them
 
 
 EXPECTED = sample.expected_figures(
@@ -190,6 +192,31 @@ class Workbook(unittest.TestCase):
                 ),
                 4,
             ).value,
+        )
+
+    def test_the_dates_covered_are_shown_so_comparisons_use_the_same_dates(self):
+        subtitle = self.wb_values["Summary"]["A2"].value
+        self.assertIn(
+            "dates covered: 1 Nov 2026 to 30 Nov 2026", subtitle
+        )  # the sample: 30 days of November
+        self.assertNotIn("incomplete", subtitle)  # a closed month
+
+    def test_month_to_date_says_the_last_day_may_be_incomplete(self):
+        days = random.Random(1216).randint(2, 27)
+        tmp = tempfile.mkdtemp()
+        sample.write(Path(tmp), "2026-12", days=days)
+        res = service.generate(
+            LocalStore(tmp),
+            Settings(),
+            Rules.load(Settings.rules_path),
+            "month-to-date",
+            date(2026, 12, days + 1),
+            usage=sample.projects_usage(False),
+        )
+        subtitle = load_workbook(io.BytesIO(res.content))["Summary"]["A2"].value
+        self.assertIn(
+            f"dates covered: 1 Dec 2026 to {days} Dec 2026 (the last day may still be incomplete)",
+            subtitle,
         )
 
     def test_tag_findings_list_the_untagged_resource(self):

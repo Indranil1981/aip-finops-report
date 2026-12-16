@@ -23,10 +23,11 @@ def run(scenario, tmp_path, rules):
         gz=scenario["gzip"],
         second_use_case=scenario["second_use_case"],
     )
+    # the projects' own tags come with every run (the collector reads them); measured usage only in some scenarios
     usage = (
         factories.demo_usage(scenario["second_use_case"])
         if scenario["measured_usage"]
-        else None
+        else factories.projects_usage(scenario["second_use_case"])
     )
     return service.generate(
         LocalStore(str(tmp_path)),

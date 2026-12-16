@@ -24,9 +24,10 @@ MANDATORY_TAGS = (
 PLATFORM_SHARED = "platform-shared"
 SHARED_CONSUMPTION = "shared-consumption"
 PLATFORM_BASELINE = "platform-baseline"
-# Reserved targets for foundryProjects and usageMapping, besides a use case's workloadid:
+# Reserved targets for usageMapping and the container naming rules, besides a use case's workloadid:
 SHARED_TARGET = "shared"  # used by all, by design, with no record per consumer: kept by the platform
 PLATFORM_TARGET = "platform"  # kept by the platform, not charged to use cases
+PROJECTS_KEY = "(foundry projects)"  # in the measured usage: the Foundry projects' own tags (no resource has this name)
 
 
 @dataclass
@@ -40,9 +41,8 @@ class Rules:
     foundry_project_tag: str = (
         "project"  # tag Foundry adds to usage of models sold by Azure (preview)
     )
-    foundry_projects: dict = field(
-        default_factory=dict
-    )  # Foundry project name -> workloadid
+    # Which use case a Foundry project belongs to comes from the project's own tags (workloadid, agentid), read from
+    # Azure with the measured usage: no list is kept. An old foundryProjects key in rules.json is ignored.
     foundry_agent_tag: str = "agent.name"  # tag Foundry adds when an agent calls a model (from November 2026)
     foundry_agents: dict = field(
         default_factory=dict
@@ -61,9 +61,6 @@ class Rules:
         rules = cls(
             cost_column=data.get("costColumn", "EffectiveCost"),
             foundry_project_tag=data.get("foundryProjectTag", "project").lower(),
-            foundry_projects={
-                k.lower(): v.lower() for k, v in data.get("foundryProjects", {}).items()
-            },
             foundry_agent_tag=data.get("foundryAgentTag", "agent.name").lower(),
             foundry_agents={
                 k.lower(): v.lower() for k, v in data.get("foundryAgents", {}).items()

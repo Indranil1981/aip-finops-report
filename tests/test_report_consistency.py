@@ -270,20 +270,28 @@ class AgentLabelsSayWhatTheyMean(unittest.TestCase):
 
 
 class PartlyTaggedResourcesAreExplained(unittest.TestCase):
-    """Finding 6: srch-azeu-aip-shd-aif-dev was both shared (81.40) and unattributed (10.39), with no explanation."""
+    """Finding 6: a shared search service was both shared and unattributed in one month, with no explanation."""
 
     def test_the_untagged_days_are_named(self):
+        rng = random.Random(1205)
+        untagged, tagged = (
+            round(rng.uniform(1, 50), 2),
+            round(rng.uniform(50, 150), 2),
+        )  # generated amounts
         rows = [
-            row(10.39, "srch-x", day="2026-12-01", workloadid="", costcenter=""),
-            shared(81.40, "srch-x", day="2026-12-05", service="knowledge-retrieval"),
+            row(untagged, "srch-x", day="2026-12-01", workloadid="", costcenter=""),
+            shared(tagged, "srch-x", day="2026-12-05", service="knowledge-retrieval"),
             row(1, "ca-acc", workloadid="acc"),
         ]
         findings = build_report(rows, RULES, "2026-12")[
             "tagFindings"
         ]  # a tag finding now
         note = next((w for w in findings if w.startswith("srch-x:")), "")
-        self.assertIn("10.39 of its cost (2026-12-01) carries no workloadid tag", note)
-        self.assertIn("81.4 is tagged, tagged from 2026-12-05", note)
+        self.assertIn(
+            f"{round(untagged, 2)} of its cost (2026-12-01) carries no workloadid tag",
+            note,
+        )
+        self.assertIn(f"{round(tagged, 2)} is tagged, tagged from 2026-12-05", note)
 
     def test_the_export_gives_each_row_its_day(self):
         cost_row = to_row(

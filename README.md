@@ -157,6 +157,19 @@ environment, whose largest resources are listed in the notes), so the report sti
 name and the email subject carry the environment (`aip-chargeback-dev-2026-12.xlsx`, "AI Platform chargeback (DEV)").
 Each environment's `USAGE_*` settings point at that environment's shared resources.
 
+## The report matches the Cost Management export, and shows it
+
+The report reads the newest run of the FOCUS export for the month and accounts for every row and cost in its files:
+the month's rows (the report), rows of other months, rows of other subscriptions (`AIP_SUBSCRIPTION_IDS`) and rows with
+no charge period add up to the files' total, to the cent. A cost that isn't a number is counted and named, never
+dropped silently. Cost Management writes a `manifest.json` with every export run, listing its files and the rows in each:
+the report checks that it read every file listed and exactly that number of rows. The Notes sheet's **Export check**
+line says whether the read was complete, and gives the files' total in both cost columns: `EffectiveCost` (amortised,
+used by the report) and `BilledCost` (the portal's "Actual cost" view). If the run wasn't read completely, or a cost
+couldn't be read, the email shows **Doesn't match the Azure bill** with the reason, and
+`REPORT_SEND_WHEN_NOT_RECONCILED = false` stops the send. The Summary states the dates covered, so a comparison with
+Cost analysis can use exactly the same days.
+
 ## How shared cost is charged: measured usage only
 
 **Each consumer (every use case, FinOps included, and the platform itself) pays its measured share of a shared
@@ -168,13 +181,26 @@ resource (tagged `workloadid = platform-shared` and `chargebackmodel = shared-co
 | Cosmos DB | Billed throughput per database and container (Azure Monitor); request units consumed if unreadable | Kept by the platform, with the reason |
 | Log Analytics | Billable data per source resource; each source resource's own `workloadid` tag decides who pays (FinOps pays exactly its own logs) | Kept by the platform, with the reason |
 | AI Search | Index size per index; queries per index if sizes are unreadable | Kept by the platform, with the reason |
-| Foundry (shared account) | Model usage per project, through the project tag (charged directly, Summary) | The shared project and usage without a project are kept by the platform; an unmapped project awaits mapping |
+| Foundry (shared account) | Model usage per project: Foundry tags each model charge with its `project`, and the project's own `workloadid` tag names the use case (charged directly, Summary) | Usage without a project (Marketplace and other partner models) is kept by the platform; a project without a use case's `workloadid` awaits mapping and is called out |
 | Private endpoints | **Follow the resource they serve**: `pe-<resource>` (or `pe-<resource>-<subresource>`) is split exactly like that resource | A name that points to no resource awaits mapping |
 | Container Apps load balancer and environment | **Follow the apps**: split by each consumer's share of the container apps' cost in the report | Kept by the platform if no apps' cost is recorded |
 | Shared MCP server, container registry, Key Vault, shared storage, anything else | No usage per consumer is recorded | Kept by the platform, with the reason (Basis column) |
 
-Within a measured resource, the platform's own usage and usage shared by design (the shared Foundry project, `shared-`
-containers) are **kept by the platform**; usage that matches no one **awaits mapping**.
+Within a measured resource, the platform's own usage and usage shared by design (`shared-<purpose>` containers) are
+**kept by the platform**; usage that matches no one **awaits mapping**.
+
+### Foundry: one shared resource, one project per use case, each project tagged
+
+There is one shared Foundry resource (`AIF-AZEU-AIP-SHD-DEV`), with one project per use case. **Each project carries its
+use case's tags**, like every resource: `workloadid` = the use case (never `platform-shared`: a project always belongs to
+one use case), and `agentid` for an agent's project. Microsoft's Foundry automatically tags each model charge with the
+`project` that made it (models sold by Azure, including Azure OpenAI; not Marketplace or other partner models), and with
+`agent.name` for agent calls from November 2026. On each run the report reads the projects and their tags from Azure
+(read-only, the same lookup that matches agent storage to projects), so a charge goes: its `project` tag → that
+project's own `workloadid` → the use case, whatever tags the Foundry resource itself carries. **Nothing is kept by hand:**
+a new project, use case or environment needs only the project's tags. A project without a use case's `workloadid` (none,
+or `platform-shared`) is called out on Tag compliance, and its model cost and agent storage await mapping until it's
+tagged; if the projects can't be read in a month, that's said instead, and no project is blamed.
 
 **Three kinds of cost that no use case pays, each shown separately:**
 
@@ -191,19 +217,19 @@ From the AI Platform Resource Tagging Standard, **section 5.2 (things that can't
 - **AI Search indexes**: names start with `<workloadid>-` (for example `acc-tender-documents`). An index that doesn't
   (such as Foundry's `ks-file-52-index`) awaits mapping until it's renamed or mapped in `usageMapping`.
 - **Blob containers and Data Lake folders**: names start with the workloadid.
-- **Foundry**: one project per agent, listed in `foundryProjects` (project name → use case, `shared` or `platform`).
+- **Foundry**: one project per use case (or per agent), each tagged with its `workloadid` (and `agentid`): see above.
 
 Cosmos DB naming convention (this README; it isn't in the standard document): a database `aip-<workloadid>` belongs to
 that use case; in a shared database, a container `<workloadid>-<purpose>` belongs to that use case and `shared-<purpose>`
 is shared by design. Each usage key is attributed by the first rule that applies: a container named after a Foundry
-project's ID → that project in `foundryProjects`; an explicit `usageMapping` line (exceptions, agent splits); a source
+project's ID → that project's own `workloadid`; an explicit `usageMapping` line (exceptions, agent splits); a source
 resource ID → that resource's own `workloadid`; the database or container name rules above. The use-case rules apply
 only to use cases the report knows (with cost, or in the rules), so a container such as `app-logs` isn't guessed.
 
 Foundry's agent service stores each project's threads, agents and run state in Cosmos DB containers named after the
 project's internal ID (`<ID>-thread-message-store`, `<ID>-run-state-v1`, …). With `USAGE_FOUNDRY_ACCOUNT_IDS` set, the
-report looks up each project's ID (read-only) and maps those containers through `foundryProjects`, the same mapping as
-the model cost. Containers named after a project ID that matches no project in the declared account are orphaned agent
+report looks up each project's ID and tags (read-only), and those containers go to the project's own `workloadid`, as
+its model cost does. Containers named after a project ID that matches no project in the declared account are orphaned agent
 storage: they await mapping, with their share.
 
 Cosmos DB is split by **billed throughput**, because the account is billed for the throughput each container reserves,

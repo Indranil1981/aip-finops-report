@@ -316,10 +316,51 @@ def write(
     data = buf.getvalue().encode("utf-8")
     path = folder / ("part_0_0001.csv.gz" if gz else "part_0_0001.csv")
     path.write_bytes(gzip.compress(data) if gz else data)
-    (folder / "manifest.json").write_text(
-        json.dumps({"runId": run_id, "files": [path.name]}), encoding="utf-8"
-    )
+    write_manifest(folder, out, [path])
     return path
+
+
+def write_manifest(
+    folder: Path, root: Path, files: list, rows_override: dict | None = None
+) -> None:
+    """The run's manifest.json in Cost Management's format: the files of the run and the data rows in each (counted
+    from the files themselves), and their total. rows_override: {file name: rows} to describe a file differently."""
+    blobs = []
+    for f in files:
+        data = (
+            gzip.decompress(f.read_bytes())
+            if f.name.endswith(".gz")
+            else f.read_bytes()
+        )
+        rows = (rows_override or {}).get(
+            f.name, max(len(data.decode("utf-8-sig").splitlines()) - 1, 0)
+        )
+        blobs.append(
+            {
+                "blobName": f.relative_to(root).as_posix(),
+                "byteCount": f.stat().st_size,
+                "dataRowCount": rows,
+            }
+        )
+    (folder / "manifest.json").write_text(
+        json.dumps(
+            {
+                "manifestVersion": "2024-04-01",
+                "byteCount": sum(b["byteCount"] for b in blobs),
+                "blobCount": len(blobs),
+                "dataRowCount": sum(b["dataRowCount"] for b in blobs),
+                "exportConfig": {
+                    "exportName": "aip-focus-daily",
+                    "type": "FocusCost",
+                    "timeFrame": "MonthToDate",
+                },
+                "runInfo": {"runId": folder.name},
+                "blobs": blobs,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -332,10 +373,6 @@ def demo_rules() -> dict:
     rules["_comment"] = (
         "Demo only: api/rules.json plus the mappings of the test-only second use case."
     )
-    rules["foundryProjects"] = {
-        **rules.get("foundryProjects", {}),
-        f"proj-azeu-aip-{SECOND_USE_CASE}-{ENV}": SECOND_USE_CASE,
-    }
     rules["usageMapping"] = [
         *rules.get("usageMapping", []),
         {"contains": f"{SECOND_USE_CASE}-", "workloadid": SECOND_USE_CASE},
@@ -359,6 +396,31 @@ def demo_rules_file() -> Path:
         _RULES_DIR = tempfile.TemporaryDirectory(prefix="finops-demo-rules-")
     path = Path(_RULES_DIR.name) / "demo-rules.json"
     return path if path.exists() else write_demo_rules(Path(_RULES_DIR.name))
+
+
+PROJECTS_KEY = "(foundry projects)"  # the collector's key for the projects' tags (chargeback.config; a test checks it)
+
+
+def projects(second_use_case: bool = True, env: str = ENV) -> dict:
+    """The shared Foundry's projects and their own tags, as Azure returns them: one project per use case, tagged with its
+    workloadid, and the platform's shared project tagged platform-shared. Generated from the use cases."""
+    found = {f"proj-azeu-aip-{uc}-{env}": {"workloadid": uc} for uc in use_cases()}
+    if second_use_case:
+        found[f"proj-azeu-aip-{SECOND_USE_CASE}-{env}"] = {
+            "workloadid": SECOND_USE_CASE
+        }
+    found[f"proj-azeu-aip-shd-{env}"] = {"workloadid": "platform-shared"}
+    return found
+
+
+def projects_usage(second_use_case: bool = True) -> dict:
+    """Only the projects' tags, as the collector returns them when there's no other measured usage."""
+    return {
+        PROJECTS_KEY: {
+            "signal": "Foundry projects and their tags (Azure Resource Manager)",
+            "projects": projects(second_use_case),
+        }
+    }
 
 
 def demo_usage(second_use_case: bool = True) -> dict:
@@ -397,6 +459,7 @@ def demo_usage(second_use_case: bool = True) -> dict:
             "signal": "Log Analytics billable data per source resource",
             "units": logs,
         },
+        **projects_usage(second_use_case),
     }
 
 
@@ -413,12 +476,6 @@ def cosmos_account() -> dict:
     orphan = project_id("a-deleted-project")
     containers = []
     owners = dict(use_cases())
-    for uc in sorted(
-        w
-        for w in rules_file_data().get("foundryProjects", {}).values()
-        if w not in ("shared", "platform")
-    ):
-        owners.setdefault(uc, [])
     for uc, agents in sorted(owners.items()):
         for agent in agents:
             containers.append(

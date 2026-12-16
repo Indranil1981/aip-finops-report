@@ -2,6 +2,7 @@
 
 import io
 import os
+import random
 import shutil
 import tempfile
 import unittest
@@ -22,6 +23,12 @@ from report.errors import ReportError
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = factories.demo_rules_file()
+
+
+def with_rows(read: tuple, extra: list) -> tuple:
+    """The export as read, with extra cost rows (they're in the report, as if the export had them)."""
+    rows, check = read
+    return rows + extra, check
 
 
 def row(
@@ -161,15 +168,22 @@ class AnEnvironmentsReport(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp)
 
+    QA, PROD, NONE = (
+        round(random.Random(f"env-{k}").uniform(0.5, 50), 2)
+        for k in ("qa", "prod", "none")
+    )
+
     def generate(self, environment):
-        real = service.load_rows
+        real = service.read_export
         extra = [
-            row("cosmos-azeu-aip-shd-aif-qa", 12.30),
-            row("aif-azeu-aip-shd-prd", 4.20, "prod"),
-            row("mystery-resource", 0.75),
+            row("cosmos-azeu-aip-shd-aif-qa", self.QA),
+            row("aif-azeu-aip-shd-prd", self.PROD, "prod"),
+            row("mystery-resource", self.NONE),
         ]
         with mock.patch.object(
-            service, "load_rows", side_effect=lambda *a, **k: real(*a, **k) + extra
+            service,
+            "read_export",
+            side_effect=lambda *a, **k: with_rows(real(*a, **k), extra),
         ):
             return service.generate(
                 LocalStore(self.tmp),
@@ -183,12 +197,15 @@ class AnEnvironmentsReport(unittest.TestCase):
         res = self.generate("dev")
         rep, env = res.report, res.report["environment"]
         self.assertTrue(rep["reconciles"])
-        self.assertEqual(env["otherEnvironments"], {"prod": 4.2, "qa": 12.3})
-        self.assertEqual(env["noEnvironment"], 0.75)
+        self.assertEqual(env["otherEnvironments"], {"prod": self.PROD, "qa": self.QA})
+        self.assertEqual(env["noEnvironment"], self.NONE)
         self.assertEqual(
             env["included"], rep["totals"]["total"]
         )  # the report covers DEV only
-        self.assertEqual(env["exportTotal"], round(env["included"] + 16.5 + 0.75, 2))
+        self.assertEqual(
+            env["exportTotal"],
+            round(env["included"] + self.QA + self.PROD + self.NONE, 2),
+        )
         self.assertTrue(res.file_name.startswith("aip-chargeback-dev-2026-12"))
         note = next(
             w for w in rep["policy"] if "no environment" in w
@@ -197,7 +214,8 @@ class AnEnvironmentsReport(unittest.TestCase):
             "It appears in no environment's report, so it is charged to no one.", note
         )
         self.assertIn(
-            "left out of this DEV report. Largest: mystery-resource (svc, 0.75).", note
+            f"left out of this DEV report. Largest: mystery-resource (svc, {self.NONE:.2f}).",
+            note,
         )
         ws = openpyxl.load_workbook(io.BytesIO(res.content))["Summary"]
         cells = {str(c.value) for r in ws.iter_rows() for c in r if c.value is not None}
@@ -207,7 +225,7 @@ class AnEnvironmentsReport(unittest.TestCase):
             cells,
         )
         self.assertIn("Left out: other environments", cells)
-        self.assertIn("PROD 4.20, QA 12.30", cells)
+        self.assertIn(f"PROD {self.PROD:.2f}, QA {self.QA:.2f}", cells)
         self.assertIn("Export total, all environments", cells)
         self.assertEqual(
             mailer.subject(res, mailer.MailSettings()),
@@ -216,12 +234,12 @@ class AnEnvironmentsReport(unittest.TestCase):
 
     def test_qa_report_and_an_environment_with_no_cost(self):
         res = self.generate("qa")
-        self.assertEqual(res.report["totals"]["total"], 12.3)
+        self.assertEqual(res.report["totals"]["total"], self.QA)
         self.assertIn("(QA)", mailer.subject(res, mailer.MailSettings()))
         with self.assertRaises(service.NoData) as ctx:
-            real = service.load_rows
+            real = service.read_export
             with mock.patch.object(
-                service, "load_rows", side_effect=lambda *a, **k: real(*a, **k)
+                service, "read_export", side_effect=lambda *a, **k: real(*a, **k)
             ):
                 service.generate(
                     LocalStore(self.tmp),

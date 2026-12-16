@@ -1,9 +1,8 @@
 """Cosmos DB in DEV, with the real containers: the agent service's containers are named after Foundry project IDs and
-mapped through foundryProjects (project name -> use case, "shared" or "platform"); independent containers by name."""
+mapped through the project's own workloadid tag (never platform-shared); independent containers by name."""
 
 import io
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -11,7 +10,7 @@ import openpyxl
 
 import _paths  # noqa: F401
 import factories
-from chargeback.config import Rules
+from chargeback.config import PROJECTS_KEY, Rules
 from chargeback.engine import build_report
 from chargeback.focus import CostRow
 from chargeback.usage import collect, list_projects
@@ -85,14 +84,27 @@ def rows():
     ]
 
 
-def usage(units, projects=PROJECTS):
-    return {
+TAGS = factories.projects(
+    second_use_case=False
+)  # each project's own tags, generated: acc's tagged acc; the
+#                                                        platform's shared project tagged platform-shared (a tagging error)
+
+
+def usage(units, projects=PROJECTS, tags=TAGS):
+    """Cosmos DB usage per container with the projects' internal IDs, and the projects' own tags, as collected."""
+    found = {
         "cosmos-azeu-aip-shd-aif-dev": {
             "signal": "Cosmos DB request units per container",
             "units": units,
             "projects": projects,
         }
     }
+    if tags is not None:
+        found[PROJECTS_KEY] = {
+            "signal": "Foundry projects and their tags",
+            "projects": tags,
+        }
+    return found
 
 
 CONTAINERS = ACCOUNT["containers"]
@@ -112,30 +124,12 @@ def units_of(*owners, agent=None):
 
 
 def expected_parts(cost=100.0):
-    """The Cosmos DB row's three parts for `cost`, computed from the generated volumes as the report rounds them."""
+    """The Cosmos DB row's three parts for `cost`, computed from the generated volumes as the report rounds them: the use
+    cases' containers are charged; nothing is kept; the platform-shared project's agent storage (a project belongs to
+    one use case, never platform-shared) and the orphaned project's await mapping."""
     total = units_of(*USE_CASE_OWNERS, "shared", "orphaned")
-    measured = (
-        cost * units_of(*USE_CASE_OWNERS) / total
-    )  # each part rounded from its exact value
-    design = cost * units_of("shared") / total
-    return round(measured, 2), round(design, 2), round(cost - measured - design, 2)
-
-
-def method_text():
-    """The Method text from the exact volumes: charged by usage (use cases' containers) and kept by the platform (the
-    shared project's), each to 0.1% of what the row shows, adding up to 100.0% (largest remainder). Orphaned
-    containers await mapping and aren't in the row. Computed here independently."""
-    charged, kept = units_of(*USE_CASE_OWNERS), units_of("shared")
-    exact = [100.0 * charged / (charged + kept), 100.0 * kept / (charged + kept)]
-    tenths = [round(p * 10) for p in exact]
-    remainder = [round(exact[i] * 10 - tenths[i], 9) for i in range(2)]
-    order = sorted(
-        range(2), key=lambda i: -remainder[i] if 1000 > sum(tenths) else remainder[i]
-    )
-    for i in range(abs(1000 - sum(tenths))):
-        tenths[order[i]] += 1 if 1000 > sum(tenths) else -1
-    labels = ("charged by usage", "kept by the platform")
-    return ", ".join(f"{label} {t / 10:g}%" for label, t in zip(labels, tenths) if t)
+    measured = cost * units_of(*USE_CASE_OWNERS) / total
+    return round(measured, 2), 0.0, round(cost - measured, 2)
 
 
 def orphan_reason():
@@ -174,7 +168,10 @@ class Parts(unittest.TestCase):
             self.assertAlmostEqual(g, e, delta=0.011)
 
 
-class SharedProjectByDesign(Parts):
+class APlatformSharedProject(Parts):
+    """The sample's shared project is tagged platform-shared, which a project never is: its agent storage awaits mapping
+    and the project is called out, instead of being kept by the platform."""
+
     def setUp(self):
         self.rules = Rules.load(RULES)
         self.rep = build_report(rows(), self.rules, "2026-12", usage(REAL_UNITS))
@@ -188,7 +185,9 @@ class SharedProjectByDesign(Parts):
         self.assertParts(
             parts(self.rep), expected_parts()
         )  # charged, kept by the platform, awaiting mapping
-        self.assertEqual(workbook.method_text(self.cosmos), method_text())
+        self.assertEqual(
+            workbook.method_text(self.cosmos), "measured"
+        )  # nothing kept beside the charged part
 
     def test_use_cases_pay_their_measured_share_only(self):
         s = {x["workloadid"]: x for x in self.rep["statement"]}
@@ -212,23 +211,35 @@ class SharedProjectByDesign(Parts):
             )
         self.assertTrue(self.rep["reconciles"])
 
-    def test_only_the_orphan_awaits_mapping_and_the_shared_project_is_kept(self):
-        [waiting] = self.rep["awaitingMapping"]["resources"]
-        self.assertEqual(waiting["reason"], orphan_reason())
+    def test_the_orphan_and_the_platform_shared_project_await_mapping_and_the_project_is_called_out(
+        self,
+    ):
+        waiting = awaiting(self.rep)
+        shared_project = next(
+            n for n, tags in TAGS.items() if tags["workloadid"] == "platform-shared"
+        )
+        self.assertIn(orphan_reason(), waiting["reason"])
+        self.assertIn(
+            f"agent storage of Foundry project(s) {shared_project}, which carry no use case's workloadid",
+            waiting["reason"],
+        )
         self.assertTrue(
-            all(i["item"].startswith(ORPHAN) for i in waiting["items"])
-        )  # nothing else awaits mapping
-        self.assertFalse(
-            any(SHD in i["item"] for i in waiting["items"])
-        )  # shared by design: kept
-        foundry = next(
-            r
-            for r in self.rep["sharedChargeback"]["resources"]
-            if r["resource"] == "AIF-AZEU-AIP-SHD-DEV"
+            all(
+                i["item"].startswith((ORPHAN, SHD)) or i["item"].startswith("and ")
+                for i in waiting["items"]
+            )
         )
         self.assertIn(
-            "the shared Foundry project is used by all agents by design",
-            foundry["keptReason"],
+            "Tag each Foundry project with its use case's workloadid", waiting["fix"]
+        )
+        [called_out] = [
+            f
+            for f in self.rep["tagFindingTable"]
+            if f["finding"].startswith("Foundry project without")
+        ]
+        self.assertEqual(
+            [(r["resource"], r["found"]) for r in called_out["resources"]],
+            [(shared_project, "platform-shared")],
         )
 
     def test_the_summary_measured_figure_is_exact(self):
@@ -263,34 +274,37 @@ class OtherTargets(Parts):
             rep["sharedChargeback"]["measuredPercent"], round(100 * 100 / 100.61, 2)
         )
 
-    def test_platform_keeps_its_share_and_it_reconciles(self):
-        rules = replace(
-            self.rules,
-            foundry_projects={
-                **self.rules.foundry_projects,
-                "proj-azeu-aip-shd-dev": "platform",
-            },
+    def test_tagging_the_project_with_its_use_case_charges_it_with_nothing_else_changed(
+        self,
+    ):
+        """Once the project carries its use case's workloadid, its model cost and agent storage go to that use case."""
+        shared_project = next(
+            n for n, tags in TAGS.items() if tags["workloadid"] == "platform-shared"
         )
-        rep = build_report(rows(), rules, "2026-12", usage(REAL_UNITS))
-        self.assertEqual(rep["totals"]["keptByPlatform"], expected_parts()[1])
-        self.assertEqual(
-            rep["totals"]["platformBaseline"], 0.61
-        )  # the shared project's model cost too
-        self.assertTrue(rep["reconciles"])
+        before = build_report(rows(), self.rules, "2026-12", usage(REAL_UNITS))
+        retagged = {**TAGS, shared_project: {"workloadid": "acc"}}
+        after = build_report(
+            rows(), self.rules, "2026-12", usage(REAL_UNITS, tags=retagged)
+        )
+        self.assertAlmostEqual(
+            after["totals"]["awaitingMapping"],
+            before["totals"]["awaitingMapping"]
+            - 0.61
+            - 100 * units_of("shared") / sum(REAL_UNITS.values()),
+            delta=0.02,
+        )
+        self.assertFalse(
+            [
+                f
+                for f in after["tagFindingTable"]
+                if f["finding"].startswith("Foundry project without")
+            ]
+        )
+        self.assertTrue(after["reconciles"])
         ws = openpyxl.load_workbook(
-            io.BytesIO(workbook.build(rep, "December 2026", True))
+            io.BytesIO(workbook.build(after, "December 2026", True))
         )
-        cells = {
-            str(c.value)
-            for r in ws["Summary"].iter_rows()
-            for c in r
-            if c.value is not None
-        }
-        self.assertIn(
-            "Kept by the platform (shared, usage per consumer not recorded)", cells
-        )
-        headers = [c.value for c in ws["Shared chargeback"][4]]
-        self.assertIn("Kept by the platform", headers)
+        self.assertIn("Charged to acc", [c.value for c in ws["Shared chargeback"][4]])
 
     def test_a_project_that_isnt_listed_is_named_in_awaiting_mapping(self):
         projects = {**PROJECTS, ORPHAN.replace("-", ""): "proj-azeu-aip-old-dev"}
@@ -329,6 +343,7 @@ class ProjectLookup(unittest.TestCase):
                     {
                         "name": "AIF-AZEU-AIP-SHD-DEV/PROJ-AZEU-AIP-ACC-DEV",
                         "properties": {"internalId": ACC_PROJECT},
+                        "tags": {"WorkloadId": " acc ", "agentid": "cae"},
                     }
                 ]
             },
@@ -337,7 +352,14 @@ class ProjectLookup(unittest.TestCase):
             "/subscriptions/s/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/AIF",
             lambda url: pages["p2" if url == "p2" else "p1"],
         )
-        self.assertEqual(got, PROJECTS)
+        self.assertEqual(
+            {info["internal"]: name for name, info in got.items()}, PROJECTS
+        )
+        self.assertEqual(
+            got["proj-azeu-aip-acc-dev"]["tags"],
+            {"workloadid": "acc", "agentid": "cae"},
+        )  # its own tags
+        self.assertEqual(got["proj-azeu-aip-shd-dev"]["tags"], {})
 
     def settings(self, foundry=("/acct/AIF-AZEU-AIP-SHD-DEV",)):
         return NS(
@@ -353,16 +375,35 @@ class ProjectLookup(unittest.TestCase):
     def metrics(self):
         return NS(query_resource=lambda *a, **k: NS(metrics=[]))
 
-    def test_the_project_list_is_attached_to_the_cosmos_usage(self):
+    def lister(self, account):
+        return {
+            name: {"internal": internal, "tags": dict(TAGS.get(name, {}))}
+            for internal, name in PROJECTS.items()
+        }
+
+    def test_the_projects_and_their_tags_come_with_the_usage(self):
         usage_, notes = collect(
             self.settings(),
             "2026-12",
             self.metrics(),
             None,
-            projects_lister=lambda a: dict(PROJECTS),
+            projects_lister=self.lister,
         )
-        self.assertEqual(usage_["cosmos-x"]["projects"], PROJECTS)
+        self.assertEqual(
+            usage_["cosmos-x"]["projects"], PROJECTS
+        )  # agent storage -> project
+        self.assertEqual(
+            usage_[PROJECTS_KEY]["projects"], {n: TAGS[n] for n in PROJECTS.values()}
+        )  # project -> tags
         self.assertEqual(notes, [])
+
+    def test_the_tags_are_read_even_without_cosmos_db_usage(self):
+        settings = self.settings()
+        settings.usage_cosmos_account_ids = []
+        usage_, _ = collect(
+            settings, "2026-12", self.metrics(), None, projects_lister=self.lister
+        )
+        self.assertIn(PROJECTS_KEY, usage_)
 
     def test_a_failed_lookup_is_a_short_note(self):
         def fail(account):
@@ -373,6 +414,9 @@ class ProjectLookup(unittest.TestCase):
                 self.settings(), "2026-12", self.metrics(), None, projects_lister=fail
             )
         self.assertEqual(usage_["cosmos-x"]["projects"], {})
+        self.assertNotIn(
+            PROJECTS_KEY, usage_
+        )  # no tags: the report says they couldn't be read, blames no project
         self.assertIn(
             "Foundry projects of AIF-AZEU-AIP-SHD-DEV not read (access refused",
             notes[0],
@@ -407,7 +451,7 @@ class NamingConvention(Parts):
         self.assertEqual(
             agents, {("acc", a) for a in factories.use_cases()["acc"]}
         )  # explicit lines still win
-        self.assertEqual(awaiting(rep)["reason"], orphan_reason())
+        self.assertIn(orphan_reason(), awaiting(rep)["reason"])
 
     def test_each_pattern(self):
         units = {
@@ -591,12 +635,11 @@ class BilledCapacity(unittest.TestCase):
         self.assertAlmostEqual(
             got[0], cost * use_cases / total, delta=0.011
         )  # charged: ACC + TST
+        self.assertEqual(got[1], 0.0)  # nothing kept
         self.assertAlmostEqual(
-            got[1], cost * shared / total, delta=0.011
-        )  # kept: the shared project
-        self.assertAlmostEqual(
-            got[2], cost * orphaned / total, delta=0.011
-        )  # awaiting mapping: orphaned
+            got[2], cost * (shared + orphaned) / total, delta=0.011
+        )  # the platform-shared project
+        #                                                                         and the orphaned one await mapping
         agents = {
             (a["workloadid"], a["agentid"]): a["amount"] for a in c["agentAllocations"]
         }
@@ -605,7 +648,7 @@ class BilledCapacity(unittest.TestCase):
             cost * hourly_weight(("aip-acc", "acc-cae")) / total,
             places=2,
         )
-        self.assertEqual(awaiting(rep)["reason"], orphan_reason())
+        self.assertIn(orphan_reason(), awaiting(rep)["reason"])
         self.assertTrue(rep["reconciles"])
 
     def collect_with(self, capacity_result):

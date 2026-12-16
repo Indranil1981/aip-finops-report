@@ -24,6 +24,7 @@ from .config import (
     PLATFORM_BASELINE,
     PLATFORM_SHARED,
     PLATFORM_TARGET,
+    PROJECTS_KEY,
     SHARED_CONSUMPTION,
     SHARED_TARGET,
     Rules,
@@ -75,8 +76,8 @@ FIXES = {
     "convention, README), or map them in rules.json (usageMapping).",
     "microsoft.operationalinsights/workspaces": "Tag each source resource with its workloadid, or map it in rules.json "
     "(usageMapping).",
-    FOUNDRY_TYPE: "Map each project to its use case in rules.json (foundryProjects): one project per agent (tagging "
-    "standard, section 5.2).",
+    FOUNDRY_TYPE: "Tag each Foundry project with its use case's workloadid (and agentid for an agent's project), as "
+    "every resource is tagged: the report reads the project's own tags.",
     ENDPOINT_TYPE: "Name the endpoint pe-<resource name>, with -<subresource> where needed, so it follows the resource it "
     "serves.",
 }
@@ -418,6 +419,31 @@ def _tag_table(findings: dict, std: dict) -> list:
     return out
 
 
+def project_tags(usage: dict | None):
+    """{project name: its own tags} from the measured usage (the collector reads them from Azure), or None when the
+    Foundry projects couldn't be read this month."""
+    for key, entry in (usage or {}).items():
+        if str(key).lower() == PROJECTS_KEY:
+            return {
+                str(name).lower(): {
+                    str(k).lower(): str(v).strip() for k, v in (tags or {}).items()
+                }
+                for name, tags in ((entry or {}).get("projects") or {}).items()
+            }
+    return None
+
+
+def project_owner(project: str, projects: dict | None) -> tuple:
+    """(use case, agentid) from the Foundry project's own tags. A project always belongs to one use case: its workloadid
+    is that use case, never platform-shared. (None, "") when the project has no use case's workloadid (none, or
+    platform-shared), or its tags couldn't be read; its cost then awaits mapping and the project is called out."""
+    tags = (projects or {}).get((project or "").lower()) or {}
+    workload = tags.get("workloadid", "").lower()
+    if not workload or workload == PLATFORM_SHARED:
+        return None, ""
+    return workload, tags.get("agentid", "").lower()
+
+
 def _apportion(values: list, target: float, step: float = 0.01) -> list:
     """Rounds each value to the step so the rounded values add up exactly to the target (largest-remainder method):
     each value is rounded to the nearest step, then the steps still missing go one by one to the values rounding moved
@@ -489,7 +515,9 @@ def build_report(
     today: date | None = None,
 ) -> dict:
     """usage: optional measured usage per shared resource for the period:
-    {resource name (case-insensitive): {"signal": "...", "units": {usage key: amount}}}."""
+    {resource name (case-insensitive): {"signal": "...", "units": {usage key: amount}}}, and under PROJECTS_KEY the
+    Foundry projects' own tags ({"projects": {project name: tags}}), which say which use case each project belongs to."""
+    projects = project_tags(usage)
     total = 0.0
     direct = defaultdict(float)  # workloadid -> cost
     cost_centres = defaultdict(Counter)  # workloadid -> Counter(costcenter -> cost)
@@ -521,7 +549,6 @@ def build_report(
         float
     )  # workloadid -> shared Foundry cost charged via the project tag
     unknown_projects = Counter()
-    shared_cc_moved = defaultdict(float)
     foundry_total = 0.0  # model cost on shared Foundry resources
     pool_by_resource = defaultdict(
         float
@@ -609,6 +636,31 @@ def build_report(
             m["name"] = row.resource_name
             m["group"] = row.resource_group
 
+        # Foundry tags each model charge with the project that made it (the project tag), and the project's own
+        # workloadid names its use case: that decides first, whatever tags the Foundry resource itself carries.
+        project = tags.get(rules.foundry_project_tag, "").lower()
+        target, project_agent = (
+            project_owner(project, projects) if project else (None, "")
+        )
+        is_foundry = row.resource_type.lower() == FOUNDRY_TYPE
+        if target:
+            agent = project_agent or tags.get(rules.foundry_agent_tag, "").lower()
+            foundry_direct[_base_name(row.resource_name)][target] += c
+            direct[target] += c
+            from_project[target] += c
+            foundry_total += c
+            foundry_attributed += c
+            by_service[(target, service)] += c
+            by_agent[
+                (target, rules.foundry_agents.get(agent, agent) if agent else NO_AGENT)
+            ] += c
+            by_environment[(target, environment)] += c
+            continue
+        if project:
+            unknown_projects[project] += (
+                c  # no use case's workloadid on the project: called out
+            )
+
         if not workload:
             unattributed += c
             by_costcenter[costcenter] += c
@@ -619,43 +671,6 @@ def build_report(
         by_environment[(workload, environment)] += c
 
         if workload == PLATFORM_SHARED:
-            project = tags.get(rules.foundry_project_tag, "").lower()
-            is_foundry = row.resource_type.lower() == FOUNDRY_TYPE
-            if project:
-                target = rules.foundry_projects.get(project)
-                if target == PLATFORM_TARGET:  # kept by the platform, by decision
-                    if is_foundry:
-                        foundry_total += c
-                    baseline += c
-                    shared_by_service[(service, PLATFORM_BASELINE)] += c
-                    service_resources[(service, PLATFORM_BASELINE)][
-                        row.resource_name or row.resource_id or "(unnamed)"
-                    ] += c
-                    continue
-                if target and target != SHARED_TARGET:
-                    agent = tags.get(rules.foundry_agent_tag, "").lower()
-                    foundry_direct[_base_name(row.resource_name)][target] += c
-                    direct[target] += c
-                    from_project[target] += c
-                    foundry_total += c
-                    foundry_attributed += c
-                    by_service[(target, service)] += c
-                    by_agent[
-                        (
-                            target,
-                            rules.foundry_agents.get(agent, agent)
-                            if agent
-                            else NO_AGENT,
-                        )
-                    ] += c
-                    shared_cc_moved[costcenter] += c
-                    by_environment[(PLATFORM_SHARED, environment)] -= c
-                    by_environment[(target, environment)] += c
-                    continue
-                if (
-                    target != SHARED_TARGET
-                ):  # shared by design: no warning, stays in the shared pool
-                    unknown_projects[project] += c
             if is_foundry:
                 foundry_total += c
             model = tags.get("chargebackmodel", "").lower()
@@ -671,14 +686,7 @@ def build_report(
                 if (
                     is_foundry or project
                 ):  # the project tag decides, whatever the resource type
-                    kind = (
-                        "shared-project"
-                        if project
-                        and rules.foundry_projects.get(project) == SHARED_TARGET
-                        else f"project:{project}"
-                        if project
-                        else "no-project"
-                    )
+                    kind = f"project:{project}" if project else "no-project"
                     foundry_pool[key][kind] += c
             else:
                 if model != PLATFORM_BASELINE:
@@ -713,6 +721,39 @@ def build_report(
 
     extra_tag_findings, extra_table = [], []
     std, sections = rules.tag_standard, rules.tag_standard.get("sections", {})
+    untagged_projects = {p: c for p, c in unknown_projects.items() if abs(c) >= 0.005}
+    if untagged_projects and projects is not None:
+
+        def found_on(p):
+            return (projects.get(p) or {}).get("workloadid") or "None"
+
+        names = ", ".join(f"{p} ({found_on(p)})" for p in sorted(untagged_projects))
+        extra_tag_findings.append(
+            f"Foundry project(s) without a use case's workloadid: {names}. A project belongs to one "
+            f"use case, never platform-shared; their model cost "
+            f"({_r(sum(untagged_projects.values())):.2f}) isn't charged to anyone until each project "
+            f"carries its use case's workloadid (tagging standard, section "
+            f"{sections.get('workloadid', '4.2')})."
+        )
+        extra_table.append(
+            finding(
+                "Foundry project without a use case's workloadid",
+                "workloadid",
+                "None, or platform-shared",
+                "Its use case's workloadid (never platform-shared)",
+                "Set workloadid = the use case on the project (and agentid for an agent's project)",
+                sections.get("workloadid", "4.2"),
+                [
+                    {
+                        "resource": p,
+                        "resourceGroup": "",
+                        "cost": c,
+                        "found": found_on(p),
+                    }
+                    for p, c in untagged_projects.items()
+                ],
+            )
+        )
     if unknown_models:
         extra_table.append(
             finding(
@@ -735,13 +776,12 @@ def build_report(
             "(tagging standard, section 4.12)."
         )
 
+    # Model cost charged through the project tag follows its use case's cost centre (the charge carries the Foundry
+    # resource's, which isn't the use case's).
     for workload, cost in from_project.items():
         cc_counter = cost_centres.get(workload)
         cc = cc_counter.most_common(1)[0][0] if cc_counter else "(no costcenter tag)"
         by_costcenter[cc] += cost
-    # Rows charged via the project tag carry the shared platform's costcenter; remove them from that bucket.
-    for row_cc, cost in shared_cc_moved.items():
-        by_costcenter[row_cc] -= cost
 
     # ---- share out the shared pool, resource by resource, by measured usage only: no rule. What can't be measured is kept
     # by the platform, with the reason; usage that can't be attributed awaits mapping, and is charged to no one.
@@ -752,7 +792,7 @@ def build_report(
     }
     known = (
         set(direct)
-        | set(rules.foundry_projects.values())
+        | {project_owner(n, projects)[0] for n in projects or {}} - {None}
         | {w for _, w, _ in rules.usage_mapping}
     ) - {SHARED_TARGET, PLATFORM_TARGET}
     results, follow = {}, []
@@ -762,10 +802,12 @@ def build_report(
         entry = usage_lc.get((name or "").lower())
         if entry and any(v and v > 0 for v in (entry.get("units") or {}).values()):
             results[key] = _allocate_measured(
-                cost, entry, rules, known, owners, rtype, name
+                cost, entry, rules, known, owners, rtype, name, projects
             )
         elif key in foundry_pool:
-            results[key] = _allocate_foundry(cost, foundry_pool[key])
+            results[key] = _allocate_foundry(
+                cost, foundry_pool[key], projects is not None
+            )
         elif rtype == ENDPOINT_TYPE or _endpoint_parents(name):
             follow.append((key, "endpoint"))
         elif rtype in APP_ENVIRONMENT_TYPES or (
@@ -1354,12 +1396,18 @@ _PROJECT_PREFIX = re.compile(
 
 
 def _map_usage(
-    key: str, entry, rules: Rules, known: set = frozenset(), owners: dict | None = None
+    key: str,
+    entry,
+    rules: Rules,
+    known: set = frozenset(),
+    owners: dict | None = None,
+    projects: dict | None = None,
 ):
     """(target, project) for a usage key: "<database>/<container>" (Cosmos DB) or a single name. target is
     (workloadid, agentid) or None; workloadid may be a use case, "shared" or "platform". The first rule that applies wins
     (naming convention, README; AI Search indexes and blob containers: tagging standard, section 5.2):
-      1. a container named after a Foundry project's internal ID (the agent service's storage) -> foundryProjects;
+      1. a container named after a Foundry project's internal ID (the agent service's storage) -> that project's own
+         workloadid tag (a project without a use case's workloadid: none);
       2. an explicit usageMapping line (exceptions, agent splits);
       3. a database aip-<workloadid> -> that use case;
       4. a container <workloadid>-<purpose> -> that use case;
@@ -1367,11 +1415,15 @@ def _map_usage(
     Rules 3 and 4 apply only to known use cases, so a container such as app-logs isn't taken for a use case "app"."""
     lowered = (key or "").lower()
     database, _, container = lowered.rpartition("/")
-    projects = (entry or {}).get("projects") or {}
+    ids = (entry or {}).get(
+        "projects"
+    ) or {}  # agent storage: project internal ID -> project name
     m = _PROJECT_PREFIX.match(container)
-    project = projects.get(m.group(1).replace("-", "")) if m and projects else None
-    if project and rules.foundry_projects.get(project):
-        return (rules.foundry_projects[project], ""), project
+    project = ids.get(m.group(1).replace("-", "")) if m and ids else None
+    if project:
+        target, agent = project_owner(project, projects)
+        if target:
+            return (target, agent), project
     explicit = rules.map_usage_key(key)
     if explicit:
         return explicit, project
@@ -1441,17 +1493,17 @@ def _from_fractions(cost: float, fractions: dict, method: str, basis: str) -> di
     )
 
 
-def _allocate_foundry(cost: float, kinds: dict) -> dict:
-    """The shared Foundry's pool: the shared project (used by all agents by design) and usage without a project are kept
-    by the platform; a project not mapped in rules.json awaits mapping."""
+def _allocate_foundry(cost: float, kinds: dict, projects_read: bool = True) -> dict:
+    """The shared Foundry's pool: usage without a project is kept by the platform (Foundry tags only models sold by
+    Azure with their project: not Marketplace or other partner models); a project without a use case's workloadid (none, or
+    platform-shared), or whose tags couldn't be read, awaits mapping."""
     reasons = []
-    if kinds.get("shared-project"):
-        reasons.append("the shared Foundry project is used by all agents by design")
     if kinds.get("no-project"):
         reasons.append(
-            "Foundry records no project for this usage (partner models, or calls outside a project)"
+            "Foundry records no project for this usage (Marketplace or other partner models, or calls "
+            "outside a project)"
         )
-    kept = kinds.get("shared-project", 0.0) + kinds.get("no-project", 0.0)
+    kept = kinds.get("no-project", 0.0)
     unknown = {
         k.split(":", 1)[1]: v for k, v in kinds.items() if k.startswith("project:")
     }
@@ -1463,13 +1515,19 @@ def _allocate_foundry(cost: float, kinds: dict) -> dict:
         if not awaiting
         else ("awaiting mapping" if not kept else "kept, and awaiting mapping")
     )
+    why = (
+        "Foundry project(s) without a use case's workloadid (a project belongs to one use case, never "
+        "platform-shared)"
+        if projects_read
+        else "the Foundry projects' tags couldn't be read this month"
+    )
     return _result(
         kept=kept,
         awaiting=awaiting,
         method=method,
-        basis=kept_reason or "projects not mapped in rules.json",
+        basis=kept_reason or why,
         kept_reason=kept_reason,
-        awaiting_reason="Foundry project(s) not mapped to a use case in rules.json",
+        awaiting_reason=why,
         awaiting_items=[
             (f"project {k}", 100 * v / whole)
             for k, v in sorted(unknown.items(), key=lambda kv: -kv[1])
@@ -1479,7 +1537,14 @@ def _allocate_foundry(cost: float, kinds: dict) -> dict:
 
 
 def _allocate_measured(
-    cost: float, entry, rules: Rules, known: set, owners: dict, rtype: str, name: str
+    cost: float,
+    entry,
+    rules: Rules,
+    known: set,
+    owners: dict,
+    rtype: str,
+    name: str,
+    projects: dict | None = None,
 ) -> dict:
     """Splits one shared resource by its measured usage: each consumer pays its share. The platform's own usage and usage
     shared by design are kept by the platform; usage that matches no one awaits mapping."""
@@ -1490,12 +1555,15 @@ def _allocate_measured(
         defaultdict(float),
         defaultdict(float),
     )
+    of_projects = defaultdict(
+        float
+    )  # agent storage of a project without a use case's workloadid
     by_design = platform = 0.0
     declared = bool(entry.get("projects"))
     for key, value in units.items():
         if not value or value <= 0:
             continue
-        target, project = _map_usage(key, entry, rules, known, owners)
+        target, project = _map_usage(key, entry, rules, known, owners, projects)
         if target and target[0] == SHARED_TARGET:
             by_design += value
         elif target and target[0] == PLATFORM_TARGET:
@@ -1508,8 +1576,10 @@ def _allocate_measured(
             and _PROJECT_PREFIX.match((key or "").lower().rpartition("/")[2])
         ):
             orphaned[key] += value
+        elif project:
+            of_projects[f"{key} (project {project})"] += value
         else:
-            unmatched[f"{key} (project {project})" if project else key] += value
+            unmatched[key] += value
     alloc, agents = defaultdict(float), defaultdict(float)
     for (workload, agent), value in mapped.items():
         amount = cost * value / total
@@ -1521,13 +1591,19 @@ def _allocate_measured(
         kept_reasons.append("the platform's own usage")
     if by_design:
         kept_reasons.append(
-            "usage shared by design (for example the shared Foundry project), with no record per consumer"
+            "usage shared by design (shared-<purpose> containers), with no record per consumer"
         )
-    waiting = {**unmatched, **orphaned}
+    waiting = {**unmatched, **of_projects, **orphaned}
     awaiting_reasons = []
     if unmatched:
         awaiting_reasons.append(
             "usage items not named per the standard or mapped in rules.json"
+        )
+    if of_projects:
+        names = sorted({k.rsplit("(project ", 1)[1].rstrip(")") for k in of_projects})
+        awaiting_reasons.append(
+            f"agent storage of Foundry project(s) {', '.join(names)}, which carry no use case's "
+            "workloadid (a project belongs to one use case, never platform-shared)"
         )
     if orphaned:
         ids = sorted(
@@ -1558,7 +1634,14 @@ def _allocate_measured(
             if len(items) > 5
             else []
         ),
-        fix=FIXES.get(rtype, DEFAULT_FIX),
+        fix=" ".join(
+            (
+                [FIXES.get(rtype, DEFAULT_FIX)]
+                if unmatched or orphaned or not of_projects
+                else []
+            )
+            + ([FIXES[FOUNDRY_TYPE]] if of_projects else [])
+        ),
     )
 
 

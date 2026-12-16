@@ -2,6 +2,7 @@
 Tag checks follow the AI Platform Resource Tagging Standard v1.0, whose allowed values rules.json carries."""
 
 import io
+import random
 import unittest
 from dataclasses import replace
 from datetime import date
@@ -29,6 +30,12 @@ GOOD = {
     "service": "app-runtime",
     "sharedresource": "false",
 }
+
+
+def with_rows(read: tuple, extra: list) -> tuple:
+    """The export as read, with extra cost rows (they're in the report, as if the export had them)."""
+    rows, check = read
+    return rows + extra, check
 
 
 def row(cost, name, rid=None, rg="rg-azeu-aip-acc-dev", **tags):
@@ -220,15 +227,23 @@ class TagValuesAgainstTheStandard(unittest.TestCase):
         self.assertTrue(line.endswith("3.75 on 2 resource(s): a-dev, b-dev."))
 
 
+_RNG = random.Random(
+    1216
+)  # generated amounts: no figure from a real report is kept in the tests
+CHILD_COST, QA_COST, PROD_COST, DEVOPS_COST = (
+    round(_RNG.uniform(0.5, 300), 2) for _ in range(4)
+)
+
+
 class EnvironmentCallOuts(unittest.TestCase):
     SUMMARY = {
-        "otherEnvironments": {"prod": 1.0, "qa": 297.77},
+        "otherEnvironments": {"prod": PROD_COST, "qa": QA_COST},
         "noEnvironmentLikely": [
             {
                 "resource": "srch-azeu-aip-acc-aif-dev/foundry-embedding-private-link",
                 "environment": "dev",
                 "where": "parent srch-azeu-aip-acc-aif-dev",
-                "cost": 2.77,
+                "cost": CHILD_COST,
             }
         ],
     }
@@ -256,7 +271,7 @@ class EnvironmentCallOuts(unittest.TestCase):
         lines = _environment_findings("dev", self.SUMMARY, RULES)
         self.assertIn(
             "srch-azeu-aip-acc-aif-dev/foundry-embedding-private-link has no environment tag, but its parent "
-            "srch-azeu-aip-acc-aif-dev ends in -dev: its 2.77 was left out of this DEV report "
+            f"srch-azeu-aip-acc-aif-dev ends in -dev: its {CHILD_COST:.2f} was left out of this DEV report "
             "(tagging standard v1.0, section 4.4).",
             lines,
         )
@@ -351,7 +366,7 @@ class EndToEndThroughTheService(unittest.TestCase):
             extra = [
                 CostRow(
                     "2026-12",
-                    12.30,
+                    QA_COST,
                     "GBP",
                     "sub",
                     "/r/cosmos-azeu-aip-shd-aif-qa",
@@ -364,7 +379,7 @@ class EndToEndThroughTheService(unittest.TestCase):
                 ),
                 CostRow(
                     "2026-12",
-                    2.77,
+                    CHILD_COST,
                     "GBP",
                     "sub",
                     child_id,
@@ -377,11 +392,11 @@ class EndToEndThroughTheService(unittest.TestCase):
                 ),
                 CostRow(
                     "2026-12",
-                    92.12,
+                    DEVOPS_COST,
                     "GBP",
                     "sub",
-                    "/subscriptions/s/providers/Microsoft.VisualStudio/organizations/"
-                    "dtaiplatform",
+                    "/subscriptions/s/providers/Microsoft.VisualStudio/"
+                    "organizations/dtaiplatform",
                     "dtaiplatform",
                     "t",
                     "Azure DevOps",
@@ -390,9 +405,11 @@ class EndToEndThroughTheService(unittest.TestCase):
                     {},
                 ),
             ]
-            real = service.load_rows
+            real = service.read_export
             with mock.patch.object(
-                service, "load_rows", side_effect=lambda *a, **k: real(*a, **k) + extra
+                service,
+                "read_export",
+                side_effect=lambda *a, **k: with_rows(real(*a, **k), extra),
             ):
                 rep = service.generate(
                     LocalStore(tmp),
@@ -425,7 +442,7 @@ class EndToEndThroughTheService(unittest.TestCase):
         )  # in rg-azeu-aip-shd-qa: QA
         self.assertIn(
             "It appears in no environment's report, so it is charged to no one.",
-            one(rep["policy"], "dtaiplatform (Azure DevOps, 92.12)"),
+            one(rep["policy"], f"dtaiplatform (Azure DevOps, {DEVOPS_COST:.2f})"),
         )
 
 

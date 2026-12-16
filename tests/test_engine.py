@@ -1,7 +1,8 @@
 import unittest
+import uuid
 
 import _paths  # noqa: F401
-from chargeback.config import Rules
+from chargeback.config import PROJECTS_KEY, Rules
 from chargeback.engine import build_report, statement_csv
 from chargeback.focus import CostRow
 
@@ -15,6 +16,13 @@ FULL = {
     "lifecyclestatus": "build",
     "sharedresource": "false",
 }
+
+
+# Foundry project internal IDs, generated (stable): no identifier from a real environment is kept in the tests
+PROJECT_A, PROJECT_B = (
+    str(uuid.uuid5(uuid.NAMESPACE_URL, f"aip-finops-report-tests/project/{n}"))
+    for n in "ab"
+)
 
 
 def row(cost, **tags):
@@ -180,11 +188,24 @@ class Rules_(unittest.TestCase):
             Rules(cost_column="ListCost").validate()
 
 
+def projects(tags: dict, usage: dict | None = None) -> dict:
+    """Measured usage carrying the Foundry projects' own tags, as the collector returns them."""
+    return {
+        **(usage or {}),
+        PROJECTS_KEY: {"signal": "Foundry projects and their tags", "projects": tags},
+    }
+
+
 class FoundryProjects(unittest.TestCase):
-    """Shared Foundry resource, one project per use case: project-tagged usage is charged directly."""
+    """Shared Foundry resource, one project per use case, each project tagged with its use case: project-tagged usage
+    is charged directly, to the workloadid on the project itself."""
 
     def setUp(self):
-        self.rules = Rules(foundry_projects={"proj-acc": "acc", "proj-hrq": "hrq"})
+        self.rules = Rules()
+        self.tags = {
+            "proj-acc": {"workloadid": "acc"},
+            "proj-hrq": {"workloadid": "hrq"},
+        }
 
     def foundry(self, cost, project=None):
         extra = {"project": project} if project else {}
@@ -220,7 +241,7 @@ class FoundryProjects(unittest.TestCase):
                 chargebackmodel="shared-consumption",
             ),
         ]
-        rep = build_report(rows, self.rules, "2026-11")
+        rep = build_report(rows, self.rules, "2026-11", projects(self.tags))
         s = {x["workloadid"]: x for x in rep["statement"]}
         self.assertEqual(
             (s["acc"]["direct"], s["acc"]["fromFoundryProject"]), (40.0, 30.0)
@@ -250,7 +271,11 @@ class FoundryProjects(unittest.TestCase):
         self.assertEqual(env[("acc", "dev")], 40.0)
         self.assertEqual(env[("platform-shared", "dev")], 10.0)
 
-    def test_an_unmapped_project_awaits_mapping(self):
+    def test_a_project_without_a_workloadid_tag_awaits_mapping_and_is_called_out(self):
+        tags = {
+            **self.tags,
+            "proj-new": {"owner": "x@infineum.com"},
+        }  # tagged, but not with workloadid
         rep = build_report(
             [
                 row(10, workloadid="acc", costcenter="dna", service="a"),
@@ -258,6 +283,7 @@ class FoundryProjects(unittest.TestCase):
             ],
             self.rules,
             "2026-11",
+            projects(tags),
         )
         self.assertEqual(
             (rep["totals"]["sharedPool"], rep["totals"]["awaitingMapping"]), (5.0, 5.0)
@@ -266,8 +292,98 @@ class FoundryProjects(unittest.TestCase):
         self.assertEqual(
             waiting["items"], [{"item": "project proj-new", "percent": 100.0}]
         )
-        self.assertIn("foundryProjects", waiting["fix"])
+        self.assertIn("workloadid", waiting["fix"])
+        self.assertNotIn("rules.json", waiting["fix"])  # nothing to maintain by hand
+        [called_out] = [
+            f
+            for f in rep["tagFindingTable"]
+            if f["finding"] == "Foundry project without a use case's workloadid"
+        ]
+        self.assertEqual([r["resource"] for r in called_out["resources"]], ["proj-new"])
         self.assertTrue(rep["reconciles"])
+
+    def test_tags_that_could_not_be_read_await_mapping_without_blaming_the_project(
+        self,
+    ):
+        rep = build_report(
+            [
+                row(10, workloadid="acc", costcenter="dna", service="a"),
+                self.foundry(5, "proj-acc"),
+            ],
+            self.rules,
+            "2026-11",
+        )  # no projects' tags this month
+        [waiting] = rep["awaitingMapping"]["resources"]
+        self.assertIn("couldn't be read", waiting["reason"])
+        self.assertFalse(
+            [
+                f
+                for f in rep["tagFindingTable"]
+                if f["finding"].startswith("Foundry project without")
+            ]
+        )
+
+    def test_a_new_project_needs_nothing_but_its_own_tags(self):
+        """A project created later, tagged like every resource: charged to its use case with no change anywhere."""
+        tags = {
+            **self.tags,
+            "proj-azeu-aip-new-qa": {"workloadid": "new", "agentid": "bot"},
+        }
+        rows = [
+            row(10, workloadid="new", costcenter="CC-NEW", service="app-runtime"),
+            self.foundry(8, "PROJ-AZEU-AIP-NEW-QA"),
+        ]
+        rep = build_report(rows, self.rules, "2026-11", projects(tags))
+        s = {x["workloadid"]: x for x in rep["statement"]}
+        self.assertEqual(
+            (s["new"]["direct"], s["new"]["fromFoundryProject"]), (18.0, 8.0)
+        )
+        agents = {
+            (a["workloadid"], a["agentid"]): a["cost"]
+            for a in rep["breakdowns"]["byAgent"]
+        }
+        self.assertEqual(agents[("new", "bot")], 8.0)  # the project's own agentid
+
+    def test_a_project_is_never_platform_shared(self):
+        """A project belongs to one use case: one tagged platform-shared is called out, and its cost awaits mapping
+        instead of being kept by the platform."""
+        tags = {**self.tags, "proj-shd": {"workloadid": "platform-shared"}}
+        rep = build_report(
+            [
+                row(10, workloadid="acc", costcenter="dna", service="a"),
+                self.foundry(6, "proj-shd"),
+            ],
+            self.rules,
+            "2026-11",
+            projects(tags),
+        )
+        self.assertEqual(
+            (rep["totals"]["awaitingMapping"], rep["totals"]["keptByPlatform"]),
+            (6.0, 0.0),
+        )
+        [called_out] = [
+            f
+            for f in rep["tagFindingTable"]
+            if f["finding"].startswith("Foundry project without")
+        ]
+        self.assertEqual(
+            [(r["resource"], r["found"]) for r in called_out["resources"]],
+            [("proj-shd", "platform-shared")],
+        )
+
+    def test_the_charge_decides_whatever_the_foundry_resources_own_tags(self):
+        """Foundry tags each model charge with its project: that decides, even if the Foundry resource itself has no
+        workloadid (Microsoft: the project tag is on the charge)."""
+        untagged_foundry = row(
+            9, costcenter="", service="model-hosting", project="proj-acc"
+        )
+        untagged_foundry.tags.pop("workloadid", None)
+        rep = build_report(
+            [untagged_foundry], self.rules, "2026-11", projects(self.tags)
+        )
+        s = {x["workloadid"]: x for x in rep["statement"]}
+        self.assertEqual(s["acc"]["fromFoundryProject"], 9.0)
+        self.assertEqual(rep["totals"]["unattributed"], 0.0)
 
 
 class FoundryAgentsAndAttribution(unittest.TestCase):
@@ -288,9 +404,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
         )
 
     def test_agent_name_splits_project_usage_per_agent(self):
-        rules = Rules(
-            foundry_projects={"proj-acc": "acc"}, foundry_agents={"cae-agent": "cae"}
-        )
+        rules = Rules(foundry_agents={"cae-agent": "cae"})
         rows = [
             self.foundry(
                 6, project="proj-acc", **{"agent.name": "cae-agent"}
@@ -300,9 +414,12 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
             ),  # unmapped: shown as is
             self.foundry(2, project="proj-acc"),
         ]  # no agent tag
+        rep = build_report(
+            rows, rules, "2026-11", projects({"proj-acc": {"workloadid": "acc"}})
+        )
         agents = {
             (a["workloadid"], a["agentid"]): a["cost"]
-            for a in build_report(rows, rules, "2026-11")["breakdowns"]["byAgent"]
+            for a in rep["breakdowns"]["byAgent"]
         }
         self.assertEqual(
             agents,
@@ -314,7 +431,7 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
         )
 
     def test_attribution_measure(self):
-        rules = Rules(foundry_projects={"proj-acc": "acc"})
+        rules = Rules()
         rows = [
             row(10, workloadid="acc", costcenter="dna", service="app-runtime"),
             self.foundry(30, project="proj-acc"),  # attributed
@@ -322,7 +439,9 @@ class FoundryAgentsAndAttribution(unittest.TestCase):
             self.foundry(4, project="proj-new"),  # unmapped project
             shared(5, "shared-consumption", "knowledge-retrieval"),
         ]  # not Foundry: not counted
-        f = build_report(rows, rules, "2026-11")["foundry"]
+        f = build_report(
+            rows, rules, "2026-11", projects({"proj-acc": {"workloadid": "acc"}})
+        )["foundry"]
         self.assertEqual(
             (
                 f["sharedFoundryModelCost"],
@@ -651,6 +770,13 @@ class PocRules(unittest.TestCase):
                 },
             }
         }
+        usage = projects(
+            {
+                "proj-azeu-aip-acc-dev": {"workloadid": "acc"},
+                "proj-azeu-aip-tst-dev": {},
+            },
+            usage,
+        )
         rep = build_report(rows, self.rules, "2026-11", usage)
         s = {x["workloadid"]: x for x in rep["statement"]}
         self.assertEqual(s["acc"]["fromFoundryProject"], 30.0)  # uppercase names match
@@ -712,8 +838,8 @@ class PocRules(unittest.TestCase):
         units = {
             "acc-cae": 40,
             "acc-trc": 20,
-            "3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store": 30,
-            "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1": 10,
+            f"{PROJECT_A}-thread-message-store": 30,
+            f"{PROJECT_B}-run-state-v1": 10,
         }
         rep = build_report(
             [acc, tst, cosmos],
@@ -742,14 +868,8 @@ class PocRules(unittest.TestCase):
         self.assertEqual(
             waiting["items"],
             [  # largest first, in full
-                {
-                    "item": "3d379cdc-649a-4530-8b8e-97aa00000000-thread-message-store",
-                    "percent": 30.0,
-                },
-                {
-                    "item": "d57c7bca-601b-44e5-bf23-be1100000000-run-state-v1",
-                    "percent": 10.0,
-                },
+                {"item": f"{PROJECT_A}-thread-message-store", "percent": 30.0},
+                {"item": f"{PROJECT_B}-run-state-v1", "percent": 10.0},
             ],
         )
         self.assertTrue(rep["reconciles"])
@@ -807,19 +927,14 @@ class PocRules(unittest.TestCase):
         import copy
 
         rules = copy.deepcopy(self.rules)
-        rules.usage_mapping = [
-            ("3d379cdc-649a-4530-8b8e-97aa00000000", "acc", ""),
-            ("d57c7bca-601b-44e5-bf23-be1100000000", "tst", ""),
-        ] + list(rules.usage_mapping)
-        self.assertEqual(
-            rules.map_usage_key(
-                "3d379cdc-649a-4530-8b8e-97aa00000000-agent-entity-store"
-            ),
-            ("acc", ""),
+        rules.usage_mapping = [(PROJECT_A, "acc", ""), (PROJECT_B, "tst", "")] + list(
+            rules.usage_mapping
         )
         self.assertEqual(
-            rules.map_usage_key("D57C7BCA-601B-44E5-BF23-BE1100000000-run-state-v1"),
-            ("tst", ""),
+            rules.map_usage_key(f"{PROJECT_A}-agent-entity-store"), ("acc", "")
+        )
+        self.assertEqual(
+            rules.map_usage_key(f"{PROJECT_B.upper()}-run-state-v1"), ("tst", "")
         )
         self.assertEqual(rules.map_usage_key("acc-trc"), ("acc", "trc"))
         self.assertEqual(

@@ -163,7 +163,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | `USAGE_SEARCH_SERVICES` | Optional: leave unset | The shared AI Search services, found the same way |
 | `USAGE_LAW_WORKSPACE_ID` | Workspace ID (a GUID) of `LAW-AZEU-AIP-SHD-DEV` | Where the logs are |
 | `USAGE_LAW_RESOURCE_NAME` | `LAW-AZEU-AIP-SHD-DEV` | Log volume per source |
-| `USAGE_FOUNDRY_ACCOUNT_IDS` | Optional: leave unset (found from the tags; a value overrides) | Maps the agent service's Cosmos DB containers to Foundry projects (read-only lookup; the app's Monitoring Reader role on the resource group covers it) |
+| `USAGE_FOUNDRY_ACCOUNT_IDS` | Optional: leave unset (found from the tags; a value overrides) | Reads the shared Foundry's projects and their own tags: each project's `workloadid` (never `platform-shared`) decides who pays its model cost and its agent storage in Cosmos DB, so every project must carry its use case's tags (read-only lookup; the app's Monitoring Reader role on the resource group covers it) |
 | `REPORT_SCHEDULE` | `0 0 7 2 * *` (07:00 UTC on the 2nd of each month) | When the report runs; Flex Consumption runs schedules on UTC |
 | `REPORT_PERIOD` | **`month-to-date` during the POC**; `previous-month` afterwards | During the POC, the previous month has no tagged test usage yet |
 | `REPORT_RECIPIENTS` | The agreed Infineum addresses, comma-separated | Who receives it |

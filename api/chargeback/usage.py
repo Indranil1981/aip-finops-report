@@ -18,6 +18,8 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
+from .config import PROJECTS_KEY
+
 log = logging.getLogger("aip.finops.report")
 
 SEARCH_QUERY = (
@@ -85,24 +87,35 @@ SHARED_TYPES = {
     "microsoft.documentdb/databaseaccounts": "cosmos",
     "microsoft.search/searchservices": "search",
     "microsoft.cognitiveservices/accounts": "foundry",
+    "microsoft.cognitiveservices/accounts/projects": "foundry",
 }
 
 
-def discover_shared(rows) -> dict:
+def discover_shared(rows, project_tag: str = "project") -> dict:
     """The shared resources to measure, from the cost data: resources tagged workloadid = platform-shared and
-    chargebackmodel = shared-consumption (tagging standard, section 4.12), by kind. Rows are this report's environment
-    only, so each environment finds its own. {"cosmos": [resource IDs], "search": [names], "foundry": [resource IDs]}"""
+    chargebackmodel = shared-consumption (tagging standard, section 4.12), by kind; and any Foundry resource whose
+    charges carry Foundry's project tag, whatever its own tags (its projects' tags decide who pays). Rows are this
+    report's environment only, so each environment finds its own.
+    {"cosmos": [resource IDs], "search": [names], "foundry": [resource IDs]}"""
     found = {"cosmos": {}, "search": {}, "foundry": {}}
     for row in rows:
         kind = SHARED_TYPES.get((row.resource_type or "").lower())
         tags = {k: str(v).strip().lower() for k, v in (row.tags or {}).items()}
+        rid = row.resource_id or ""
+        if kind == "foundry":
+            cut = rid.lower().find(
+                "/projects/"
+            )  # a project's ID -> its Foundry resource's
+            rid = rid[:cut] if cut >= 0 else rid
+            if tags.get(project_tag):
+                found["foundry"].setdefault(rid.lower(), rid)
+                continue
         if (
             not kind
             or tags.get("workloadid") != "platform-shared"
             or tags.get("chargebackmodel") != "shared-consumption"
         ):
             continue
-        rid = row.resource_id or ""
         found[kind].setdefault(
             rid.lower(), resource_name(rid) if kind == "search" else rid
         )
@@ -241,20 +254,28 @@ PROJECTS_API = "https://management.azure.com{account}/projects?api-version=2025-
 
 
 def list_projects(account_id: str, get_json) -> dict:
-    """{internal ID without dashes: project name} for one Foundry account (Azure Resource Manager, read-only).
-    The agent service names a project's Cosmos DB containers after its internal ID. get_json(url) returns the parsed
-    response; nextLink pages are followed."""
+    """{project name: {"internal": internal ID without dashes, "tags": the project's own tags}} for one Foundry account
+    (Azure Resource Manager, read-only). Each use case's project carries its use case's tags (workloadid, and agentid
+    for an agent's project), as every resource does: the report reads them, so no list is kept anywhere. The agent
+    service names a project's Cosmos DB containers after its internal ID. get_json(url) returns the parsed response;
+    nextLink pages are followed."""
     projects, url = {}, PROJECTS_API.format(account=account_id.rstrip("/"))
     while url:
         page = get_json(url)
         for p in page.get("value", []):
+            name = str(p.get("name", "")).split("/")[-1].lower()
+            if not name:
+                continue
             internal = (
                 str((p.get("properties") or {}).get("internalId") or "")
                 .replace("-", "")
                 .lower()
             )
-            if internal:
-                projects[internal] = str(p.get("name", "")).split("/")[-1].lower()
+            tags = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in (p.get("tags") or {}).items()
+            }
+            projects[name] = {"internal": internal, "tags": tags}
         url = page.get("nextLink")
     return projects
 
@@ -399,19 +420,16 @@ def collect(
         for rid in settings.usage_cosmos_account_ids
         if resource_name(rid) in usage
     ]
-    if (
-        cosmos
-        and projects_lister
-        and getattr(settings, "usage_foundry_account_ids", ())
-    ):
-        projects = {}
+    if projects_lister and getattr(settings, "usage_foundry_account_ids", ()):
+        projects, all_read = {}, True
         for account in settings.usage_foundry_account_ids:
             try:
                 projects.update(projects_lister(account))
             except Exception as exc:  # noqa: BLE001 - noted for the report, details logged
+                all_read = False
                 notes.append(
                     f"Foundry projects of {resource_name(account)} not read ({short_reason(exc, 'Reader')}); "
-                    "agent storage can't be matched to projects, so it awaits mapping."
+                    "their model cost and agent storage can't be matched to use cases, so they await mapping."
                 )
                 log.warning(
                     "Foundry projects of %s not read (%s): %s",
@@ -420,15 +438,28 @@ def collect(
                     exc,
                     exc_info=exc,
                 )
+        if all_read:  # partly read: no tags at all, so no project is taken for untagged by mistake
+            usage[PROJECTS_KEY] = {
+                "signal": "Foundry projects and their tags (Azure Resource Manager)",
+                "projects": {name: info["tags"] for name, info in projects.items()},
+            }
         for entry in cosmos:
-            entry["projects"] = projects
+            entry["projects"] = {
+                info["internal"]: name
+                for name, info in projects.items()
+                if info["internal"]
+            }
     return usage, notes
 
 
 def collect_from_env(
     settings, period: str
 ) -> tuple[dict, list]:  # pragma: no cover - needs Azure
-    if not (settings.usage_cosmos_account_ids or settings.usage_law_workspace_id):
+    if not (
+        settings.usage_cosmos_account_ids
+        or settings.usage_law_workspace_id
+        or getattr(settings, "usage_foundry_account_ids", ())
+    ):
         return {}, []
     from azure.identity import DefaultAzureCredential
     from azure.monitor.query import LogsQueryClient, MetricsQueryClient
