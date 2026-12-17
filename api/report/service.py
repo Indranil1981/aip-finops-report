@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import calendar
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
@@ -137,6 +139,13 @@ def _export_warnings(check: dict) -> list:
             f"Export check: {bad['rows']} cost value(s) in the export aren't numbers (for example "
             f"{', '.join(repr(x) for x in bad.get('examples', []))}) and were counted as 0."
         )
+    subs = check.get("subscriptions") or []
+    if len(subs) > 1 and not check.get("subscriptionFilter"):
+        out.append(
+            f"Export check: the export holds cost from {len(subs)} subscriptions "
+            f"({', '.join(s['name'] or s['id'] for s in subs)}) and AIP_SUBSCRIPTION_IDS isn't set, so all of "
+            "them are in this report. Set it to the AI Platform's subscription to report that one only."
+        )
     none = check.get("noPeriod") or {}
     if none.get("rows"):
         out.append(
@@ -165,6 +174,17 @@ def _export_attention(check: dict) -> list:
                 "severity": "critical",
                 "amount": 0.0,
                 "text": "Some cost lines couldn't be read, so these figures may be too low.",
+            }
+        )
+    if len(check.get("subscriptions") or []) > 1 and not check.get(
+        "subscriptionFilter"
+    ):
+        out.append(
+            {
+                "severity": "critical",
+                "amount": 0.0,
+                "text": "The cost data covers more than one subscription, so these figures may include cost from "
+                "outside the AI Platform.",
             }
         )
     if (check.get("noPeriod") or {}).get("rows"):
@@ -254,6 +274,17 @@ def _environment_finding_rows(env: str, summary: dict, rules) -> list:
     return rows
 
 
+def _calendar_days(period: str, found: dict, partial: bool) -> list:
+    """Every day of the report: the whole month (28 to 31 days) for a closed month; for month to date, from the 1st to
+    the last day the export holds."""
+    year, month = map(int, period.split("-"))
+    last = calendar.monthrange(year, month)[1]
+    if partial:
+        days = [int(d[8:10]) for d in found if len(d) >= 10 and d[:7] == period]
+        last = max(days) if days else 0
+    return [f"{period}-{d:02d}" for d in range(1, last + 1)]
+
+
 def generate(
     exports_store,
     settings: Settings,
@@ -277,6 +308,18 @@ def generate(
         rows, export_check = read_export(
             store, folder, blobs, rules, period, settings.subscription_ids
         )
+    by_day = defaultdict(
+        lambda: defaultdict(float)
+    )  # the evidence: each day by environment (the report's own rule)
+    for r in rows:
+        by_day[r.day or r.period][environments.environment_of(r) or ""] += r.cost
+    for day in _calendar_days(period, by_day, periods.is_partial(period, today)):
+        by_day.setdefault(
+            day, defaultdict(float)
+        )  # every calendar day listed: a day without cost shows 0.00
+    export_check["dailyByEnvironment"] = [
+        {"day": d, "environments": dict(e)} for d, e in sorted(by_day.items())
+    ]
     env_summary, env_notes, env_findings, env_policy, env_rows = None, [], [], [], []
     if (
         settings.report_environment

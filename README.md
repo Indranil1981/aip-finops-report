@@ -89,7 +89,8 @@ Security (CodeQL and dependency scanning) with a gate that fails on open High or
 `devops/pipelines/finops/deploy-finops-dev.yml` runs on every merge into `main`: static analysis and
 tests, builds the package once, and releases that same package to DEV, then QA, then PROD, each after its
 environment's approval, checking each Function App answers. QA, PROD and the security gate in this pipeline switch on
-in `finops-config.yml` (see `docs/pipeline.md`). The tests run on a Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
+in `finops-config.yml` (see `docs/pipeline.md`). To test a branch in DEV before it's merged, run the pipeline by hand on that branch
+and tick **Release this branch to DEV**; QA and PROD never release from a branch. The tests run on a Microsoft-hosted agent (`ubuntu-latest`); the build and release stages run on the self-hosted pool inside the network
 (`POOL-AIP-DEV`), whose machines already trust the company proxy, and publish with Azure Functions Core Tools as the
 platform's other Function App pipelines do; settings are in
 `devops/pipelines/finops/finops-config.yml`. One-time set-up by Infra: [docs/pipeline.md](docs/pipeline.md). `python tools/make_package.py` builds the
@@ -158,6 +159,23 @@ environment, whose largest resources are listed in the notes), so the report sti
 name and the email subject carry the environment (`aip-chargeback-dev-2026-12.xlsx`, "AI Platform chargeback (DEV)").
 Each environment's `USAGE_*` settings point at that environment's shared resources.
 
+## One rounding, every sheet the same
+
+Every figure the workbook shows in more than one place is the same to the cent. Amounts are rounded once, against the
+figure they belong to, and every other sheet that shows the same money splits those rounded figures instead of
+rounding again: a use case's direct cost against its statement figure, a shared resource's parts against its Shared
+chargeback figures, the Foundry sheet against the Resources rows. `tests/consistency.py` lists every cross-check
+(the Summary, the reconciliation, Resources, Shared chargeback, Awaiting mapping, Foundry, the breakdowns and the Export
+check), and `tests/test_consistency.py` runs it on sample and randomised exports as LibreOffice recalculates them.
+
+## Resource types in the FOCUS export
+
+Microsoft's FOCUS export puts a display name in `ResourceType` ("Azure Cosmos DB account") and the Azure Resource
+Manager type code in `x_ResourceType` (`microsoft.documentdb/databaseaccounts`). The report's rules (Foundry, container
+apps, private endpoints, the shared resources it measures) use the code, so it reads `x_ResourceType`; without it, the
+type comes from the `ResourceId`, and only then from `ResourceType`. Foundry's project-level rows are named
+`resource@project@…`: the project comes from Foundry's `project` tag or, without it, from that name.
+
 ## The report matches the Cost Management export, and shows it
 
 The report reads the newest run of the FOCUS export for the month and accounts for every row and cost in its files:
@@ -170,6 +188,23 @@ used by the report) and `BilledCost` (the portal's "Actual cost" view). If the r
 couldn't be read, the email shows **Doesn't match the Azure bill** with the reason, and
 `REPORT_SEND_WHEN_NOT_RECONCILED = false` stops the send. The Summary states the dates covered, so a comparison with
 Cost analysis can use exactly the same days.
+
+Beside the statement, the Summary's **Reconciliation** table shows the whole chain, each step a formula: the export
+file's total; less rows of other months, other subscriptions and with no charge period; the month in the export; less
+other environments and cost with no environment; this report; and its parts (charged to use cases, kept by the platform
+as platform cost or as unmeasured shared cost, awaiting mapping, unattributed). Two checks say Yes when the parts add up
+to this report and this report equals the statement's total. Every line adds up to the cent: a rounding cent between
+the file's total and the month is carried by the largest part left out, so the report's own figures stay as shown.
+
+Only the AI Platform's subscription is reported: `AIP_SUBSCRIPTION_IDS` (required, on each Function App) names it, and
+any other subscription's cost in the export is left out and shown. The **Export check** sheet is the evidence for the
+export total: the run folder read and the manifest result; each file of the run with when it was written, its rows
+read, the rows the manifest lists, and its EffectiveCost and BilledCost; the month's cost by subscription, each marked
+in this report or not;
+and each day of the month by environment (Every environment, DEV, QA, PROD, Other or none, with this report's
+environment named), every table adding up by formula to the Summary's reconciliation. `docs/verify-export-total.md`
+explains how to check these figures independently: against the downloaded files (a PowerShell script), and against
+Cost analysis, day by day and environment by environment.
 
 ## How shared cost is charged: measured usage only
 
@@ -249,7 +284,16 @@ so in one line.
 
 ### What the workbook shows
 
-Summary (statement, key figures, chart), By service, By agent, By environment, By cost centre, Shared platform,
+Summary (statement, key figures, chart, reconciliation), **Resources** (every resource of the report from the export,
+one row per part where a resource is shared by parts: Foundry projects, Cosmos DB containers, AI Search indexes, Log
+Analytics sources; its readable resource type and service, resource group, subscription, workloadid tag, who it's
+charged to, the first and last day with cost (the first and last day the export has a cost row for it, never assumed;
+a last day before the report's, highlighted, means it stopped costing then, for example deleted), the
+sheet that shows the same cost from another angle, charged to use cases, kept by the platform, awaiting mapping,
+unattributed, and its resource ID; checks by formula that each column is the Summary's figure, and that the rows marked
+Shared chargeback and Foundry are those sheets' totals), By service, By agent, By environment, By cost centre, Shared
+platform,
+**Foundry** (every Foundry resource and project: who pays and how),
 Shared chargeback (charged by usage and kept by the platform, each resource with its basis or reason), **Awaiting
 mapping** (its own sheet), **Tag compliance** (the findings against the tagging standard, one row per kind of finding:
 the tag, the value found, what the standard expects, what to do, the section, how many resources and the cost),

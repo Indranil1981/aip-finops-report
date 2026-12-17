@@ -45,16 +45,19 @@ class Workbook(unittest.TestCase):
             self.wb_values.sheetnames,
             [
                 "Summary",
+                "Resources",
                 "By service",
                 "By agent",
                 "By environment",
                 "By cost centre",
                 "Shared platform",
+                "Foundry",
                 "Shared chargeback",
                 "Awaiting mapping",
                 "Tag compliance",
                 "Tag findings",
                 "Notes",
+                "Export check",
             ],
         )
 

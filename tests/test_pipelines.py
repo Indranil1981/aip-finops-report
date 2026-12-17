@@ -522,20 +522,32 @@ def _branch(key, taken, context):
     return None, None
 
 
-def template_calls(pipeline_path, switches=None):
-    """The pipeline's stage template calls, with its ${{ if }} blocks applied for these switches."""
+def run_parameters(doc, given=None):
+    """The pipeline's runtime parameters (chosen when it's run by hand): their defaults, or the values given, rendered
+    as Azure DevOps puts them into the YAML (a boolean as True or False)."""
+    values = {p["name"]: p.get("default") for p in doc.get("parameters") or []}
+    values.update(given or {})
+    return {k: (str(v) if isinstance(v, bool) else v) for k, v in values.items()}
+
+
+def template_calls(pipeline_path, switches=None, run=None):
+    """The pipeline's stage template calls, with its ${{ if }} blocks applied for these switches and run parameters."""
     doc = yaml.safe_load(pipeline_path.read_text())
     return resolve(
-        doc["stages"], {"variables": config_variables(switches), "parameters": {}}
+        doc["stages"],
+        {
+            "variables": config_variables(switches),
+            "parameters": run_parameters(doc, run),
+        },
     )
 
 
-def expand_stages(pipeline_path, switches=None):
+def expand_stages(pipeline_path, switches=None, run=None):
     """The pipeline's stages as Azure DevOps compiles them: each template expanded with the values passed (or its
-    defaults), for finops-config.yml's switches as shipped or as given."""
+    defaults), for finops-config.yml's switches as shipped or as given, and the run parameters chosen."""
     variables = config_variables(switches)
     stages = []
-    for call in template_calls(pipeline_path, switches):
+    for call in template_calls(pipeline_path, switches, run):
         template = yaml.safe_load(
             (pipeline_path.parent / call["template"]).resolve().read_text()
         )
@@ -570,7 +582,7 @@ def three_releases_supported():
 
 
 def evaluate(expr, branch, variables, dependencies_succeeded):
-    """Evaluates the expressions used here: and(), in(), eq(), succeeded(), variables['X'] and variables.X."""
+    """Evaluates the expressions used here: and(), or(), in(), eq(), succeeded(), variables['X'] and variables.X."""
     expr = expr.strip()
     if expr == "succeeded()":
         return dependencies_succeeded
@@ -595,6 +607,8 @@ def evaluate(expr, branch, variables, dependencies_succeeded):
     vals = [evaluate(a, branch, variables, dependencies_succeeded) for a in args]
     if name == "and":
         return all(vals)
+    if name == "or":
+        return any(vals)
     if name == "eq":
         return str(vals[0]).lower() == str(vals[1]).lower()
     if name == "in":
@@ -611,8 +625,8 @@ class ReleasePipeline(unittest.TestCase):
     PATH = PIPES / "finops" / "deploy-finops-dev.yml"
     RELEASES = {"DEV": "Release", "QA": "Release_QA", "PROD": "Release_PROD"}
 
-    def stages(self, **switches):
-        return {s["stage"]: s for s in expand_stages(self.PATH, switches)}
+    def stages(self, run=None, **switches):
+        return {s["stage"]: s for s in expand_stages(self.PATH, switches, run)}
 
     def need_three_releases(self):
         if not three_releases_supported():
@@ -764,22 +778,42 @@ class ReleasePipeline(unittest.TestCase):
             stage["condition"], f"refs/heads/{branch}", {}, previous_succeeded
         )
 
-    def test_dev_releases_only_from_main(self):
-        """Every release, DEV included, only from main: a branch runs the checks and the build, never a release."""
-        stage = self.stages()["Release"]
-        for branch, releases in (
-            ("main", True),
-            ("feature/pipeline-trigger-and-test-deps", False),
-            ("feature/other", False),
-        ):
-            self.assertEqual(
-                evaluate(stage["condition"], f"refs/heads/{branch}", {}, True),
-                releases,
-                branch,
+    def test_dev_releases_from_main_or_a_branch_only_when_asked(self):
+        """A merge into main releases to DEV; a branch only when the run is started by hand with RELEASE_BRANCH_TO_DEV
+        ticked (testing before the merge). Off by default."""
+        doc = yaml.safe_load(self.PATH.read_text())
+        [param] = doc["parameters"]
+        self.assertEqual(
+            (param["name"], param["type"], param["default"]),
+            ("RELEASE_BRANCH_TO_DEV", "boolean", False),
+        )
+        default, asked = (
+            self.stages()["Release"],
+            self.stages(run={"RELEASE_BRANCH_TO_DEV": True})["Release"],
+        )
+        for branch in ("feature/pipeline-trigger-and-test-deps", "feature/other"):
+            self.assertFalse(
+                evaluate(default["condition"], f"refs/heads/{branch}", {}, True), branch
             )
+            self.assertTrue(
+                evaluate(asked["condition"], f"refs/heads/{branch}", {}, True), branch
+            )
+        self.assertTrue(evaluate(default["condition"], "refs/heads/main", {}, True))
         self.assertFalse(
-            evaluate(stage["condition"], "refs/heads/main", {}, False)
+            evaluate(asked["condition"], "refs/heads/feature/x", {}, False)
         )  # only after Build succeeded
+
+    def test_qa_and_prod_never_release_from_a_branch_even_when_asked(self):
+        self.need_three_releases()
+        stages = self.stages(run={"RELEASE_BRANCH_TO_DEV": True}, **ALL_ON)
+        for name in ("Release_QA", "Release_PROD"):
+            self.assertFalse(
+                evaluate(stages[name]["condition"], "refs/heads/feature/x", {}, True),
+                name,
+            )
+            self.assertTrue(
+                evaluate(stages[name]["condition"], "refs/heads/main", {}, True), name
+            )
 
     def test_which_branches_may_release(self):
         self.need_three_releases()

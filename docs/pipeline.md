@@ -25,7 +25,7 @@ devops/pipelines/
 |---|---|---|
 | A pull request into `main` | `test-finops.yml`, through the branch policy's build validation (YAML `pr:` triggers are ignored on Azure Repos) | Static Analysis, then Test |
 | Weekly, Sunday 00:00 UTC, on `main` | `cve-scan-finops.yml` (schedule only) | Security scan, then Security gating: finds new CVE findings in unchanged dependencies, even when nothing changed |
-| A merge into `main` | `deploy-finops-dev.yml` (the pipeline `aip-finops-report-dev`) | Static Analysis, Test (and Security scan with its gate, once switched on), Build once, then Release to DEV, Release to QA, Release to PROD, each after its environment's approval. Each release publishes the same package to that environment's Function App and checks `GET /api/health`. Every release runs only from `main`; QA and PROD are in the pipeline once switched on (below) |
+| A merge into `main` | `deploy-finops-dev.yml` (the pipeline `aip-finops-report-dev`) | Static Analysis, Test (and Security scan with its gate, once switched on), Build once, then Release to DEV, Release to QA, Release to PROD, each after its environment's approval. Each release publishes the same package to that environment's Function App and checks `GET /api/health`. Releases run from `main` (a manual run can release a branch to DEV, below); QA and PROD are in the pipeline once switched on (below) |
 
 ## Static analysis, tests and security
 
@@ -90,10 +90,18 @@ released without passing code checks and tests.
 One pipeline releases to every environment, as Microsoft documents multistage pipelines: a merge into `main` runs the
 checks, builds the package once, and releases that same package to DEV, then QA, then PROD. Each release waits for its
 environment's approval (checks on the Azure DevOps environments, not in the code), and starts only if the previous
-release succeeded and its health check answered. Every release runs only from `main`: a branch runs the checks and the
-build only. Each environment's names come
+release succeeded and its health check answered. Releases run from `main`; QA and PROD never release from a
+branch. Each environment's names come
 from `finops-config.yml`, and the app's settings live on each Function App, so nothing in the package is specific to
 an environment.
+
+### Testing a branch in DEV before it's merged
+
+Run the pipeline by hand: **Pipelines** > `aip-finops-report-dev` > **Run pipeline** > choose the branch > tick
+**Release this branch to DEV (testing a branch before it's merged)** > **Run**. The checks and the build run as usual,
+then Release to DEV, after the DEV environment's approval. The box is off by default, so a merge into `main` releases as
+usual and nothing has to be removed before merging. QA and PROD never release from a branch. The next run on `main`
+puts `main`'s package back on DEV.
 
 ### The switches in `finops-config.yml`
 
@@ -148,7 +156,7 @@ PROD: the same, with `PROD_RELEASE_ENABLED`.
 | Check | DEV | QA | PROD |
 |---|---|---|---|
 | Approval | As today (the environment existed before FinOps) | Alex only | Alex only |
-| Branch control | None (the pipeline itself releases only from `main`) | `refs/heads/main`, branch protection required | `refs/heads/main`, branch protection required |
+| Branch control | None (a branch can be released to DEV for testing, below) | `refs/heads/main`, branch protection required | `refs/heads/main`, branch protection required |
 | Business hours | None | None | The support team's working hours |
 | Exclusive lock | None | Not needed | Yes (only the latest waiting run deploys; each package contains all earlier changes) |
 | Approval timeout | None | 7 to 14 days, to cover Alex's absences (an unapproved stage is then skipped, and can be run again) | 7 to 14 days |

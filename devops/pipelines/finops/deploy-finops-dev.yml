@@ -1,6 +1,7 @@
 # Release pipeline for the FinOps report: on each merge into main, run the static analysis and the tests, build the
 # code package once, then release that same package to DEV, then QA, then PROD, each after its environment's
-# approval. Every release runs only from main. The QA and PROD stages, and the security gate, are included once
+# approval. Releases run from main; a manual run can release a branch to DEV only (RELEASE_BRANCH_TO_DEV), never to QA
+# or PROD. The QA and PROD stages, and the security gate, are included once
 # switched on in finops-config.yml (QA_RELEASE_ENABLED, PROD_RELEASE_ENABLED, SECURITY_GATE_ENABLED).
 # The file keeps its name so the existing pipeline (aip-finops-report-dev) keeps working.
 trigger:
@@ -15,6 +16,15 @@ trigger:
       - devops
       - pyproject.toml     # dependency changes (with uv.lock) are released too
       - uv.lock
+
+# Testing a branch in DEV before it's merged: run the pipeline by hand, pick the branch and tick this. Off by default,
+# so a merge into main releases as usual; the DEV environment's approval still applies; QA and PROD never release
+# from a branch.
+parameters:
+  - name: RELEASE_BRANCH_TO_DEV
+    displayName: Release this branch to DEV (testing a branch before it's merged)
+    type: boolean
+    default: false
 
 variables:
   - template: finops-config.yml
@@ -45,7 +55,7 @@ stages:
   - template: ../templates/deployment-template.yml
     parameters:
       STAGE_DISPLAY_NAME: Release to DEV
-      CONDITION: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+      CONDITION: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq('${{ parameters.RELEASE_BRANCH_TO_DEV }}', 'true')))
       DEPLOYMENT_ENVIRONMENT: $(DEV_DEPLOYMENT_ENVIRONMENT)
       ACA_POOL: $(DEV_ACA_POOL)
       ADO_SERVICE_CONNECTION: $(DEV_ADO_SERVICE_CONNECTION)

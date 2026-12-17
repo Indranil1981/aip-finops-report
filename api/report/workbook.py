@@ -416,6 +416,635 @@ def export_check_text(rep: dict) -> str:
     )
 
 
+def _reconciliation(ws, f, rep: dict, top: int, total_row: int, envs) -> None:
+    """Beside the statement (columns I and J): the export file's total, step by step, down to this report and its parts,
+    each step a formula, with two checks. Every line adds up to the cent: any rounding cent is carried by the parts left
+    out, so the report's own figures stay exactly as shown elsewhere."""
+    t, check = rep["totals"], rep.get("exportCheck")
+    month = envs["exportTotal"] if envs else t["total"]
+    col, row = 8, top
+    ws.set_column(col, col, 50)
+    ws.set_column(col + 1, col + 1, 14)
+    ws.write(row, col, "Reconciliation: the export file to this report", f.header)
+    ws.write(row, col + 1, "Amount", f.header)
+    row += 1
+    ref = {}
+
+    def line(key, label, value, label_fmt, money_fmt, formula=None):
+        nonlocal row
+        ws.write(row, col, label, label_fmt)
+        if formula:
+            ws.write_formula(row, col + 1, formula, money_fmt, value)
+        else:
+            ws.write_number(row, col + 1, value, money_fmt)
+        ref[key] = cell(row, col + 1)
+        row += 1
+
+    file_total = None
+    if check:
+        left = [
+            check["otherMonths"]["cost"],
+            check["otherSubscriptions"]["cost"],
+            check["noPeriod"]["cost"],
+        ]
+        file_total = check["fileTotal"]
+        if any(left):  # a rounding cent goes to the largest part left out
+            i = max(range(3), key=lambda k: abs(left[k]))
+            left[i] = round(left[i] + round(file_total - month - sum(left), 2), 2)
+        else:
+            file_total = month  # the same rows: no cent can differ
+        line(
+            "file",
+            f"Export file total (every row, {check['costColumn']})",
+            file_total,
+            f.label,
+            f.money,
+        )
+        line("months", "less: rows of other months", left[0], f.text_indent, f.money)
+        line(
+            "subs", "less: rows of other subscriptions", left[1], f.text_indent, f.money
+        )
+        line(
+            "noperiod",
+            "less: rows with no charge period",
+            left[2],
+            f.text_indent,
+            f.money,
+        )
+        line(
+            "month",
+            "The month in the export",
+            month,
+            f.total_label,
+            f.total_money,
+            f"={ref['file']}-{ref['months']}-{ref['subs']}-{ref['noperiod']}",
+        )
+    else:
+        line("month", "The month in the export", month, f.total_label, f.total_money)
+    if envs:  # one line per column of the Export check sheet's days
+        others, this = envs["otherEnvironments"], envs["environment"]
+        keys = []
+        for key, label in ENV_COLUMNS:
+            if key != this:
+                line(
+                    f"env-{key}",
+                    f"less: {label}",
+                    others.get(key, 0.0),
+                    f.text_indent,
+                    f.money,
+                )
+                keys.append(f"env-{key}")
+        unknown = {k: v for k, v in others.items() if k not in dict(ENV_COLUMNS)}
+        what = ", ".join([k.upper() for k in unknown] + ["no environment"])
+        line(
+            "env-other",
+            f"less: other or none ({what}; see Notes)",
+            round(envs["noEnvironment"] + sum(unknown.values()), 2),
+            f.text_indent,
+            f.money,
+        )
+        keys.append("env-other")
+        line(
+            "report",
+            f"This report: {this.upper()}",
+            t["total"],
+            f.total_label,
+            f.total_money,
+            f"={ref['month']}-" + "-".join(ref[k] for k in keys),
+        )
+    else:
+        line(
+            "report",
+            "This report: every environment",
+            t["total"],
+            f.total_label,
+            f.total_money,
+            f"={ref['month']}",
+        )
+    first = row
+    line(
+        "charged",
+        "Charged to use cases",
+        t["chargedToUseCases"],
+        f.text_indent,
+        f.money,
+    )
+    line(
+        "baseline",
+        "Kept by the platform: platform cost (platform-baseline)",
+        t["platformBaseline"],
+        f.text_indent,
+        f.money,
+    )
+    line(
+        "kept",
+        "Kept by the platform: shared cost not measured",
+        t["keptByPlatform"],
+        f.text_indent,
+        f.money,
+    )
+    line(
+        "awaiting",
+        "Awaiting mapping (charged to no one yet)",
+        t["awaitingMapping"],
+        f.text_indent,
+        f.money,
+    )
+    line(
+        "unattributed",
+        "Unattributed (no workloadid tag)",
+        t["unattributed"],
+        f.text_indent,
+        f.money,
+    )
+    parts = f"SUM({cell(first, col + 1)}:{cell(row - 1, col + 1)})"
+    total_parts = round(
+        t["chargedToUseCases"]
+        + t["platformBaseline"]
+        + t["keptByPlatform"]
+        + t["awaitingMapping"]
+        + t["unattributed"],
+        2,
+    )
+    ws.write(row, col, "Check: the parts add up to this report", f.label)
+    ws.write_formula(
+        row,
+        col + 1,
+        f'=IF(ROUND({parts}-{ref["report"]},2)=0,"Yes","No")',
+        f.label,
+        "Yes" if round(total_parts - t["total"], 2) == 0 else "No",
+    )
+    row += 1
+    ws.write(row, col, "Check: this report equals the statement's total", f.label)
+    ws.write_formula(
+        row,
+        col + 1,
+        f'=IF(ROUND({ref["report"]}-{cell(total_row, 6)},2)=0,"Yes","No")',
+        f.label,
+        "Yes" if rep["reconciles"] else "No",
+    )
+    shown = {
+        "month": month,
+        "report": t["total"],
+        "file": file_total if check else None,
+        "otherSubscriptions": left[1] if check else 0.0,
+    }
+    return {"ref": ref, "shown": shown}
+
+
+def _resources_sheet(wb, f, rep: dict, period_label: str, recon: dict) -> None:
+    """Every resource of the report, from the export: what it is (its readable resource type and service), where its
+    cost went, and its resource ID. Each column adds up by formula to the Summary's figure, and the total to this
+    report's total."""
+    envs, ref = rep.get("environment"), recon["ref"]
+    scope = envs["environment"].upper() if envs else "every environment"
+    s = wb.add_worksheet("Resources")
+    s.write(0, 0, f"Resources: {period_label}", f.title)
+    s.write(
+        1,
+        0,
+        f"Every resource in this report ({scope}), from the Cost Management export, and where its cost went. "
+        "Each column adds up to the Summary; the resource ID finds the resource in the Azure portal. First and "
+        "last day with cost: the first and last day the export has a cost row for the resource, never assumed; "
+        "a highlighted last day is before the report's last day, so the resource stopped costing then (for "
+        "example, it was deleted or stopped).",
+        f.subtitle,
+    )
+    found = rep.get("resources") or []
+    if not found:
+        s.write(3, 0, "No resource cost in this report.", f.text)
+        return
+    headers = [
+        "Resource",
+        "Part",
+        "Resource type",
+        "Service",
+        "Resource group",
+        "Subscription",
+        "workloadid tag",
+        "Charged to",
+        "Also on",
+        "Charged to use cases",
+        "Kept by the platform",
+        "Awaiting mapping",
+        "Unattributed",
+        "Total",
+        "First day with cost",
+        "Last day with cost",
+        "Resource ID",
+    ]
+    rows = [
+        [
+            r["resource"],
+            r["part"],
+            r["type"],
+            r["service"],
+            r["resourceGroup"],
+            r["subscription"],
+            r["workloadid"] or "(none)",
+            r["chargedTo"],
+            r["alsoOn"],
+            r["charged"],
+            r["kept"],
+            r["awaiting"],
+            r["unattributed"],
+            r["total"],
+            r.get("firstDay", ""),
+            r.get("lastDay", ""),
+            r["resourceId"],
+        ]
+        for r in found
+    ]
+    top = 3
+    _table(
+        s,
+        f,
+        top,
+        headers,
+        rows,
+        {9, 10, 11, 12, 13},
+        [32, 30, 24, 20, 24, 20, 14, 26, 24, 14, 14, 14, 13, 13, 14, 14, 60],
+        total=True,
+        wrap_cols={1, 7, 8},
+        align_top=True,
+    )
+    report_last = max((r.get("lastDay") or "" for r in found), default="")
+    for i in range(len(rows)):  # each row's total = its parts, by formula
+        r = top + 1 + i
+        s.write_formula(
+            r, 13, f"=SUM({cell(r, 9)}:{cell(r, 12)})", f.money_top, rows[i][13]
+        )
+        if (
+            rows[i][15] and rows[i][15] < report_last
+        ):  # stopped costing before the report's last day
+            s.write(r, 15, rows[i][15], f.warn)
+    total_row = top + 1 + len(rows)
+    t = rep["totals"]
+    s.write(total_row + 2, 0, "Check: each column is the Summary's figure", f.label)
+    s.write_formula(
+        total_row + 2,
+        9,
+        f"=IF(AND(ROUND({cell(total_row, 9)}-Summary!{ref['charged']},2)=0,"
+        f"ROUND({cell(total_row, 10)}-Summary!{ref['baseline']}-Summary!{ref['kept']},2)=0,"
+        f"ROUND({cell(total_row, 11)}-Summary!{ref['awaiting']},2)=0,"
+        f'ROUND({cell(total_row, 12)}-Summary!{ref["unattributed"]},2)=0),"Yes","No")',
+        f.label,
+        "Yes"
+        if (
+            round(sum(r[9] for r in rows) - t["chargedToUseCases"], 2) == 0
+            and round(
+                sum(r[10] for r in rows) - t["platformBaseline"] - t["keptByPlatform"],
+                2,
+            )
+            == 0
+            and round(sum(r[11] for r in rows) - t["awaitingMapping"], 2) == 0
+            and round(sum(r[12] for r in rows) - t["unattributed"], 2) == 0
+        )
+        else "No",
+    )
+    rep.setdefault("_xref", {})["resources"] = (
+        s,
+        top + 1,
+        total_row - 1,
+        total_row + 4,
+    )
+    s.write(
+        total_row + 3, 0, "Check: the total is this report's total (Summary)", f.label
+    )
+    s.write_formula(
+        total_row + 3,
+        9,
+        f'=IF(ROUND({cell(total_row, 13)}-Summary!{ref["report"]},2)=0,"Yes","No")',
+        f.label,
+        "Yes" if round(sum(r[13] for r in rows) - t["total"], 2) == 0 else "No",
+    )
+    s.freeze_panes(top + 1, 1)
+    s.ws.print_area = f"A1:{cell(total_row + 5, 15)}"  # printed one page wide: the resource IDs stay on screen only
+
+
+def _resources_cross_checks(f, rep: dict) -> None:
+    """On the Resources sheet: the rows marked 'Shared chargeback' add up to that sheet's total, and the rows marked
+    'Foundry' to the Foundry sheet's, by formula (each sheet shows the same money from another angle)."""
+    xref = rep.pop("_xref", {})
+    if "resources" not in xref:
+        return
+    s, first, last, row = xref["resources"]
+    marks, totals = (
+        f"{cell(first, 8)}:{cell(last, 8)}",
+        f"{cell(first, 13)}:{cell(last, 13)}",
+    )
+    found = {r["alsoOn"] for r in rep.get("resources") or []}
+    for key, mark, label in (
+        (
+            "shared",
+            "Shared chargeback",
+            "the rows marked Shared chargeback are that sheet's total",
+        ),
+        ("foundry", "Foundry", "the rows marked Foundry are the Foundry sheet's total"),
+    ):
+        here = round(
+            sum(r["total"] for r in rep.get("resources") or [] if mark in r["alsoOn"]),
+            2,
+        )
+        if key in xref:
+            ref, there = xref[key]
+            s.write(row, 0, f"Check: {label}", f.label)
+            s.write_formula(
+                row,
+                9,
+                f'=IF(ROUND(SUMPRODUCT(--ISNUMBER(SEARCH("{mark}",{marks})),{totals})-{ref},2)=0,'
+                '"Yes","No")',
+                f.label,
+                "Yes" if round(here - there, 2) == 0 else "No",
+            )
+            row += 1
+        elif any(mark in x for x in found):
+            s.write(row, 0, f"Check: {label}", f.label)
+            s.write(row, 9, "No", f.label)
+            row += 1
+
+
+def _cents(values: list, target: float) -> list:
+    """The values rounded to cents that add up exactly to target (the largest remainders take the odd cents)."""
+    if not values:
+        return []
+    rounded = [round(v, 2) for v in values]
+    residual = round((target - sum(rounded)) * 100)
+    step = 0.01 if residual > 0 else -0.01
+    order = sorted(range(len(values)), key=lambda i: -(values[i] - rounded[i]) / step)
+    for k in range(abs(residual)):
+        i = order[k % len(order)]
+        rounded[i] = round(rounded[i] + step, 2)
+    return rounded
+
+
+ENV_COLUMNS = (("dev", "DEV"), ("qa", "QA"), ("prod", "PROD"))
+
+
+def _export_check_sheet(wb, f, rep: dict, period_label: str, recon: dict) -> None:
+    """The evidence for the export total: the run read, each of its files (rows read, rows in the manifest, totals), and
+    each day of the month by environment, every table adding up to the Summary's reconciliation by formula, with how to
+    check the figures against the files or Cost analysis."""
+    check, envs, t = rep.get("exportCheck"), rep.get("environment"), rep["totals"]
+    s = wb.add_worksheet("Export check")
+    s.write(0, 0, f"Export check: {period_label}", f.title)
+    s.write(
+        1,
+        0,
+        "The export run this report read and its totals, so anyone can check them against the files, or against "
+        "Cost analysis (amortised cost, daily, the same subscription and dates). See docs/verify-export-total.md.",
+        f.subtitle,
+    )
+    if not check:
+        s.write(
+            3,
+            0,
+            "No export check: this report wasn't built from an export run.",
+            f.text,
+        )
+        return
+    ref, shown = recon["ref"], recon["shown"]
+    s.write(3, 0, "Run folder", f.label)
+    s.write(3, 1, (rep.get("source") or {}).get("run", ""), f.text)
+    s.write(4, 0, "Read", f.label)
+    s.write(
+        4,
+        1,
+        export_check_text(rep),
+        f.warn if rep.get("exportComplete") is False else f.text,
+    )
+
+    # each file of the run: its rows (and the manifest's) and totals, adding up to the reconciliation's first line
+    files = check.get("fileDetail") or []
+    s.write(6, 0, "Files of the run", f.label)
+    costs = _cents(
+        [x["cost"] for x in files],
+        shown["file"] if shown["file"] is not None else check["fileTotal"],
+    )
+    billed = _cents([x["billed"] for x in files], check["fileTotalBilled"])
+    rows = [
+        [
+            x["file"],
+            x["written"],
+            x["rows"],
+            "" if x["manifestRows"] is None else x["manifestRows"],
+            c,
+            b,
+        ]
+        for x, c, b in zip(files, costs, billed)
+    ]
+    nxt = _table(
+        s,
+        f,
+        7,
+        [
+            "File",
+            "Written",
+            "Rows read",
+            "Rows in the manifest",
+            check["costColumn"],
+            "BilledCost",
+        ],
+        rows,
+        {4, 5},
+        [34, 22, 14, 20, 16, 16],
+        total=True,
+    )
+    files_total = cell(7 + len(rows) + 1, 4)
+    s.write(
+        nxt - 1,
+        0,
+        "Check: the files' total is the Summary's export file total",
+        f.label,
+    )
+    if shown["file"] is not None and "file" in ref:
+        s.write_formula(
+            nxt - 1,
+            5,
+            f'=IF(ROUND({files_total}-Summary!{ref["file"]},2)=0,"Yes","No")',
+            f.label,
+            "Yes" if round(sum(costs) - shown["file"], 2) == 0 else "No",
+        )
+
+    # the month's cost by subscription: in this report (AIP_SUBSCRIPTION_IDS) or left out
+    subs = check.get("subscriptions") or []
+    s.write(nxt + 1, 0, "Subscriptions in the export (the month)", f.label)
+    chosen = check.get("subscriptionFilter") or []
+    s.write(
+        nxt + 1,
+        1,
+        ("AIP_SUBSCRIPTION_IDS keeps " + ", ".join(chosen))
+        if chosen
+        else "AIP_SUBSCRIPTION_IDS isn't set: every subscription in the export is in this report",
+        f.text,
+    )
+    inside = [x for x in subs if x["included"]]
+    outside = [x for x in subs if not x["included"]]
+    sub_rows = [
+        [x["name"] or "(no name)", x["id"], x["rows"], c, "Yes"]
+        for x, c in zip(inside, _cents([x["cost"] for x in inside], shown["month"]))
+    ] + [
+        [x["name"] or "(no name)", x["id"], x["rows"], c, "No"]
+        for x, c in zip(
+            outside, _cents([x["cost"] for x in outside], shown["otherSubscriptions"])
+        )
+    ]
+    sub_top = nxt + 2
+    nxt = _table(
+        s,
+        f,
+        sub_top,
+        [
+            "Subscription",
+            "Subscription ID",
+            "Rows",
+            check["costColumn"],
+            "In this report",
+        ],
+        sub_rows,
+        {3},
+        [34, 40, 14, 20, 16],
+        total=True,
+    )
+    if sub_rows:
+        first_sub, last_sub = sub_top + 1, sub_top + len(sub_rows)
+        flags, money = (
+            f"{cell(first_sub, 4)}:{cell(last_sub, 4)}",
+            f"{cell(first_sub, 3)}:{cell(last_sub, 3)}",
+        )
+        s.write(
+            nxt - 1,
+            0,
+            "Check: the subscriptions in this report are the month in the export (Summary)",
+            f.label,
+        )
+        s.write_formula(
+            nxt - 1,
+            5,
+            f'=IF(ROUND(SUMIF({flags},"Yes",{money})-Summary!{ref["month"]},2)=0,"Yes","No")',
+            f.label,
+            "Yes"
+            if round(sum(r[3] for r in sub_rows if r[4] == "Yes") - shown["month"], 2)
+            == 0
+            else "No",
+        )
+        nxt += 1
+
+    # each day of the month, by environment (the report's own rule: the resource group first)
+    top = nxt + 1
+    days = check.get("dailyByEnvironment") or []
+    this = envs["environment"].upper() if envs else ""
+    s.write(
+        top,
+        0,
+        "Each day of the month, by environment"
+        + (f" (this report: {this})" if this else ""),
+        f.label,
+    )
+    columns = [*ENV_COLUMNS, ("", "Other or none")]
+    exact = {
+        key: [
+            sum(
+                v
+                for e, v in d["environments"].items()
+                if (e == key if key else e not in dict(ENV_COLUMNS))
+            )
+            for d in days
+        ]
+        for key, _ in columns
+    }
+    if envs:  # the environment summary's figures, as the Summary shows them
+        others = envs["otherEnvironments"]
+        targets = {
+            key: (
+                envs["included"] if key == envs["environment"] else others.get(key, 0.0)
+            )
+            for key, _ in ENV_COLUMNS
+        }
+        targets[""] = round(
+            envs["noEnvironment"]
+            + sum(v for k, v in others.items() if k not in dict(ENV_COLUMNS)),
+            2,
+        )
+    else:
+        targets = {key: round(sum(exact[key]), 2) for key, _ in columns}
+        biggest = max(targets, key=lambda k: abs(targets[k]))
+        targets[biggest] = round(
+            targets[biggest] + shown["month"] - sum(targets.values()), 2
+        )
+    split = {key: _cents(exact[key], targets[key]) for key, _ in columns}
+    first = top + 2
+    table_rows = [
+        [
+            d["day"],
+            round(sum(split[k][i] for k, _ in columns), 2),
+            *[split[k][i] for k, _ in columns],
+        ]
+        for i, d in enumerate(days)
+    ]
+    _table(
+        s,
+        f,
+        top + 1,
+        ["Day", "Every environment", *[label for _, label in columns]],
+        table_rows,
+        {1, 2, 3, 4, 5},
+        [34, 22, 14, 20, 16, 16],
+        total=True,
+    )
+    for i in range(
+        len(table_rows)
+    ):  # every environment = the environments, by formula, each day
+        r = first + i
+        s.write_formula(
+            r, 1, f"=SUM({cell(r, 2)}:{cell(r, 5)})", f.money, table_rows[i][1]
+        )
+    total_row = first + len(table_rows)
+    row = total_row + 2
+    s.write(
+        row, 0, "Check: every environment is the month in the export (Summary)", f.label
+    )
+    s.write_formula(
+        row,
+        5,
+        f'=IF(ROUND({cell(total_row, 1)}-Summary!{ref["month"]},2)=0,"Yes","No")',
+        f.label,
+        "Yes"
+        if round(sum(r[1] for r in table_rows) - shown["month"], 2) == 0
+        else "No",
+    )
+    if envs:
+        col = (
+            2 + [k for k, _ in ENV_COLUMNS].index(envs["environment"])
+            if envs["environment"] in dict(ENV_COLUMNS)
+            else 5
+        )
+        row += 1
+        s.write(row, 0, f"Check: {this} is this report (Summary)", f.label)
+        s.write_formula(
+            row,
+            5,
+            f'=IF(ROUND({cell(total_row, col)}-Summary!{ref["report"]},2)=0,"Yes","No")',
+            f.label,
+            "Yes"
+            if round(sum(r[col] for r in table_rows) - t["total"], 2) == 0
+            else "No",
+        )
+
+    row += 2
+    s.write(row, 0, "How to check these figures", f.label)
+    steps = [
+        "1. The files: download the run folder's files and manifest.json from the exports container, and add up the "
+        f"{check['costColumn']} column (the PowerShell check in docs/verify-export-total.md): it equals the files' total.",
+        "2. Cost analysis: the subscription, Amortized cost, granularity Daily, the same dates: each day equals Every "
+        "environment. To check one environment, filter Resource group name by its suffix (-dev, -qa, -prod).",
+        "3. A small difference on the last day is the export running before Cost Management completed that day: compare a "
+        "report and a download of the same run.",
+    ]
+    for i, line in enumerate(steps, start=row + 1):
+        s.write(i, 0, line, f.text)
+
+
 def build(rep: dict, period_label: str, partial: bool) -> bytes:
     wb = _Book()
     f = _Formats(wb)
@@ -577,6 +1206,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         ws.write(check_row + 5, 0, "Export total, all environments", f.label)
         ws.write_number(check_row + 5, 6, envs["exportTotal"], f.money)
 
+    recon = _reconciliation(ws, f, rep, top, total_row, envs)
+
     # key figures (rows 9-13), linked to the statement where possible; the shared pool sits in B12 (used by Share %)
     ws.write(8, 0, "Key figures", f.label)
     ws.write(9, 0, "Total cost", f.text)
@@ -632,6 +1263,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         )  # below the environment lines, never over them
         ws.insert_chart(chart_row, 0, chart, {"x_scale": 1.3, "y_scale": 0.75})
 
+    _resources_sheet(wb, f, rep, period_label, recon)
+
     # ---------------------------------------------------------------- breakdowns
     b = rep["breakdowns"]
 
@@ -655,7 +1288,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             [[x["workloadid"], x["agentid"], x["cost"]] for x in b["byAgent"]],
             [14, 22, 16],
             {2},
-            "Agent: the resource's agentid tag. (not agent-specific): the use case's resources without one. "
+            "Agent: the resource's agentid tag; for model cost, the Foundry project's agentid tag, or Foundry's agent.name "
+            "tag on agent calls. (not agent-specific): the use case's resources without one. "
             "(no agents): none of the use case's resources carries one.",
         ),
         (
@@ -709,7 +1343,8 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
             s.write(
                 nxt + 2,
                 0,
-                "Not attributed (no project tag, for example a partner model, or an unmapped project)",
+                "Not attributed (no project tag, for example a partner model, or a project without a use "
+                "case's workloadid)",
                 f.text,
             )
             s.write_number(nxt + 2, 2, fd["notAttributed"], f.money)
@@ -732,6 +1367,47 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
 
     # ---------------------------------------------------------------- shared chargeback (per shared resource)
     sc = rep.get("sharedChargeback") or {"useCases": [], "resources": []}
+    # ---------------------------------------------------------------- Foundry: every Foundry resource and project
+    found = rep.get("foundryResources") or []
+    s = wb.add_worksheet("Foundry")
+    s.write(0, 0, f"Foundry: {period_label}", f.title)
+    s.write(
+        1,
+        0,
+        "Every Foundry resource and project: who pays for its cost, and how. A project's cost carries Foundry's "
+        "project tag, or the project in its resource name (resource@project).",
+        f.subtitle,
+    )
+    if found:
+        _table(
+            s,
+            f,
+            3,
+            ["Foundry resource", "Project", "Charged to", "Agent", "How", "Cost"],
+            [
+                [
+                    x["resource"],
+                    x["project"] or "(the resource itself)",
+                    x["chargedTo"],
+                    x["agent"],
+                    x["how"],
+                    x["cost"],
+                ]
+                for x in found
+            ],
+            {5},
+            [26, 30, 18, 14, 58, 14],
+            total=True,
+            wrap_cols={4},
+            align_top=True,
+        )
+        rep.setdefault("_xref", {})["foundry"] = (
+            f"Foundry!{cell(3 + len(found) + 1, 5)}",
+            round(sum(x["cost"] for x in found), 2),
+        )
+    else:
+        s.write(3, 0, "No Foundry cost this period.", f.text)
+
     s = wb.add_worksheet("Shared chargeback")
     s.write(0, 0, f"Shared chargeback: {period_label}", f.title)
     s.write(
@@ -787,6 +1463,11 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         [34, 20, 30, 60, 14] + [16] * (len(ucs) + (1 if kept else 0)) + [32],
         indent_cols={len(headers) - 1},
     )
+    if rows:
+        rep.setdefault("_xref", {})["shared"] = (
+            f"'Shared chargeback'!{cell(3 + len(rows) + 1, 4)}",
+            round(sum(r[4] for r in rows), 2),
+        )
     s.freeze_panes(4, 1)
 
     # ---------------------------------------------------------------- awaiting mapping (its own sheet)
@@ -1016,6 +1697,9 @@ def build(rep: dict, period_label: str, partial: bool) -> bytes:
         for i, line in enumerate(lines or ["None"], start=row):
             s.write(i, 1, line, fmt if lines else f.text)
         row += max(1, len(lines)) + 1
+
+    _export_check_sheet(wb, f, rep, period_label, recon)
+    _resources_cross_checks(f, rep)
 
     for sheet in wb.worksheets():
         sheet.set_landscape()

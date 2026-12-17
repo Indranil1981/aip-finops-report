@@ -157,7 +157,7 @@ Each resource **also** gets the extra tags listed for it in sections 2 to 4.
 | `EXPORTS_ACCOUNT_URL` | `https://azeuaipfinopsdev.blob.core.windows.net` | Where the cost files are |
 | `EXPORTS_CONTAINER` | `exports` | The export's container |
 | `EXPORTS_PREFIX` | `aip/focus-daily` | The export's folder |
-| `AIP_SUBSCRIPTION_IDS` | DT AI Platform subscription ID | Limits the report to this subscription |
+| `AIP_SUBSCRIPTION_IDS` | **Required:** the DT AI Platform subscription's ID (on each Function App, never in the code) | Only this subscription's cost is reported; any other subscription in the export is left out and shown (Summary reconciliation, Export check). Without it, an export holding several subscriptions is reported whole, with a warning |
 | `REPORT_ENVIRONMENT` | `dev` (QA: `qa`, PROD: `prod`) | Limits the report to this environment's resources (by resource group; else the environment tag, else the name's suffix) |
 | `USAGE_COSMOS_ACCOUNT_IDS` | Optional: leave unset | The shared Cosmos DB accounts are found from their tags (platform-shared, shared-consumption); a value here overrides that |
 | `USAGE_SEARCH_SERVICES` | Optional: leave unset | The shared AI Search services, found the same way |

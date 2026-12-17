@@ -37,6 +37,7 @@ NO_AGENT = "(not agent-specific)"  # a use case's resources without an agentid t
 NO_AGENTS = "(no agents)"  # a use case none of whose resources carries an agentid tag
 NO_WORKLOAD = "(no workloadid)"
 FOUNDRY_TYPE = "microsoft.cognitiveservices/accounts"
+NO_PROJECT = "(no project)"  # a Foundry resource's usage without a project
 APP_TYPE = "microsoft.app/containerapps"
 APP_ENVIRONMENT_TYPES = ("microsoft.app/managedenvironments",)
 ENDPOINT_TYPE = "microsoft.network/privateendpoints"
@@ -444,6 +445,151 @@ def project_owner(project: str, projects: dict | None) -> tuple:
     return workload, tags.get("agentid", "").lower()
 
 
+def _round_groups(exact: dict, group_of, targets: dict) -> dict:
+    """Each amount rounded to cents so that each group adds up exactly to its target (a figure another sheet shows):
+    the largest remainders take the odd cents. A group without a target adds up to its own rounded total."""
+    groups = defaultdict(list)
+    for key in exact:
+        groups[group_of(key)].append(key)
+    out = {}
+    for group, keys in groups.items():
+        target = targets.get(group, _r(math.fsum(exact[k] for k in keys)))
+        out.update(zip(keys, _apportion([exact[k] for k in keys], target)))
+    return out
+
+
+def _ledger_rows(
+    ledger: dict,
+    shown_direct: dict,
+    shown_baseline: dict,
+    shown_unattributed: dict,
+    shown_pool: dict,
+) -> list:
+    """Every resource (and part) of the report with where its cost went, in the cents every other sheet shows: its direct
+    cost rounded with its use case's statement figure, its share of a shared resource with that resource's Shared
+    chargeback figures, its platform cost and unattributed cost with the Summary's. Costliest resource first."""
+    charged, kept, awaiting = (
+        defaultdict(lambda: defaultdict(float)),
+        defaultdict(float),
+        defaultdict(float),
+    )
+    for (k, w, _), v in shown_direct.items():
+        charged[k][w] = _r(charged[k][w] + v)
+    for (k, (_, kind, w)), v in shown_pool.items():
+        if kind == "charged":
+            charged[k][w] = _r(charged[k][w] + v)
+        elif kind == "kept":
+            kept[k] = _r(kept[k] + v)
+        else:
+            awaiting[k] = _r(awaiting[k] + v)
+
+    def exact_empty(k):
+        e = ledger[k]
+        return not (
+            any(abs(v) >= 1e-9 for v in e["direct"].values())
+            or any(abs(v) >= 1e-9 for v in e["pool"].values())
+            or abs(e["baseline"]) >= 1e-9
+            or abs(e["unattributed"]) >= 1e-9
+        )
+
+    with_parts = {(k[0], k[1]) for k in ledger if k[2]}
+    out = []
+    for k in ledger:
+        if exact_empty(k) and (k[2] or (k[0], k[1]) in with_parts):
+            continue  # a resource's own row emptied by its parts, or an empty part
+        name, group, part = k
+        e = ledger[k]
+        to = sorted(
+            ((w, a) for w, a in charged[k].items() if abs(a) >= 0.005),
+            key=lambda wa: -abs(wa[1]),
+        )
+        charged_to = (
+            "; ".join(f"{w} {a:,.2f}" for w, a in to)
+            if len(to) > 1
+            else (to[0][0] if to else "")
+        )
+        agents = e.get("agents") or set()
+        if (
+            len(to) == 1 and len(agents) == 1 and next(iter(agents))
+        ):  # named only when it's one agent's cost
+            charged_to += f" (agent {next(iter(agents))})"
+        on = [
+            s
+            for s in (
+                "Shared chargeback",
+                "Foundry",
+                "Shared platform",
+                "By service",
+                "Tag findings",
+            )
+            if s in e["on"]
+        ]
+        row = {
+            "resource": name,
+            "part": part,
+            "resourceGroup": group,
+            "subscription": e.get("subscription", ""),
+            "firstDay": e.get("first", ""),
+            "lastDay": e.get("last", ""),
+            "type": e["type"],
+            "service": e["service"],
+            "workloadid": e["tag"],
+            "resourceId": e["id"],
+            "chargedTo": charged_to,
+            "alsoOn": "; ".join(on),
+            "charged": _r(sum(charged[k].values())),
+            "kept": _r(kept[k] + shown_baseline.get(k, 0.0)),
+            "awaiting": awaiting[k],
+            "unattributed": shown_unattributed.get(k, 0.0),
+        }
+        row["total"] = _r(
+            row["charged"] + row["kept"] + row["awaiting"] + row["unattributed"]
+        )
+        out.append(row)
+    resource_total = defaultdict(float)
+    for r in out:
+        resource_total[(r["resource"], r["resourceGroup"])] += r["total"]
+    return sorted(
+        out,
+        key=lambda r: (
+            -abs(resource_total[(r["resource"], r["resourceGroup"])]),
+            r["resource"].lower(),
+            r["part"] != "",
+            -abs(r["total"]),
+            r["part"],
+        ),
+    )
+
+
+def _foundry_rows(foundry_detail: dict, resources: list) -> list:
+    """The Foundry sheet's rows (resource, project, who pays, agent, how), rounded so each resource and project adds up
+    exactly to its rows on the Resources sheet."""
+    shown = defaultdict(float)
+    for r in resources:
+        if "Foundry" in r["alsoOn"]:
+            shown[(r["resource"], "" if r["part"] == NO_PROJECT else r["part"])] += r[
+                "total"
+            ]
+    rounded = _round_groups(
+        dict(foundry_detail),
+        lambda key: (key[0], key[1]),
+        {k: _r(v) for k, v in shown.items()},
+    )
+    return [
+        {
+            "resource": r,
+            "project": pr,
+            "chargedTo": who,
+            "agent": ag,
+            "how": how,
+            "cost": cost,
+        }
+        for (r, pr, who, ag, how), cost in sorted(
+            rounded.items(), key=lambda kv: (kv[0][0].lower(), -abs(kv[1]), kv[0][1])
+        )
+    ]
+
+
 def _apportion(values: list, target: float, step: float = 0.01) -> list:
     """Rounds each value to the step so the rounded values add up exactly to the target (largest-remainder method):
     each value is rounded to the nearest step, then the steps still missing go one by one to the values rounding moved
@@ -539,6 +685,25 @@ def build_report(
     currencies = Counter()
     warnings = []
     unknown_model_cost = 0.0
+    foundry_detail = defaultdict(
+        float
+    )  # (resource, project, who pays, agent, how) -> cost: the Foundry sheet
+    # The Resources sheet: each resource (and part) with its exact amounts by origin, so that each is rounded against
+    # the figure it belongs to and every sheet shows the same cents: direct[(use case, "resource" or "project")],
+    # baseline (platform cost), unattributed, and pool[(shared resource index, kind, use case)] from the shared split.
+    ledger = defaultdict(
+        lambda: {
+            "type": "",
+            "service": "",
+            "tag": "",
+            "id": "",
+            "direct": defaultdict(float),
+            "baseline": 0.0,
+            "unattributed": 0.0,
+            "pool": defaultdict(float),
+            "on": set(),
+        }
+    )
     unknown_models = defaultdict(
         float
     )  # (resource, group, chargebackmodel found) -> platform-shared cost
@@ -638,13 +803,76 @@ def build_report(
 
         # Foundry tags each model charge with the project that made it (the project tag), and the project's own
         # workloadid names its use case: that decides first, whatever tags the Foundry resource itself carries.
-        project = tags.get(rules.foundry_project_tag, "").lower()
+        is_foundry = row.resource_type.lower() in (
+            FOUNDRY_TYPE,
+            FOUNDRY_TYPE + "/projects",
+        )
+        project = tags.get(rules.foundry_project_tag, "").lower() or (
+            _name_project(row.resource_name) if is_foundry else ""
+        )
         target, project_agent = (
             project_owner(project, projects) if project else (None, "")
         )
-        is_foundry = row.resource_type.lower() == FOUNDRY_TYPE
+        agent = project_agent or tags.get(rules.foundry_agent_tag, "").lower()
+        name = row.resource_name or row.resource_id or "(unnamed)"
+        entry = ledger[
+            (
+                name.split("@", 1)[0] if is_foundry or project else name,
+                row.resource_group or "",
+                project or (NO_PROJECT if is_foundry else ""),
+            )
+        ]
+        entry["type"] = entry["type"] or row.resource_type_name or row.resource_type
+        entry["service"] = entry["service"] or row.service_name
+        entry["tag"] = entry["tag"] or workload
+        entry["id"] = entry["id"] or row.resource_id
+        entry["subscription"] = (
+            entry.get("subscription") or row.subscription_name or row.subscription_id
+        )
+        if row.day:  # the first and last day the export shows cost for it
+            entry["first"] = min(entry.get("first") or row.day, row.day)
+            entry["last"] = max(entry.get("last") or row.day, row.day)
         if target:
-            agent = project_agent or tags.get(rules.foundry_agent_tag, "").lower()
+            entry.setdefault("agents", set()).add(agent or "")
+        if is_foundry or project:
+            entry["on"].add("Foundry")
+        if (
+            is_foundry or project
+        ):  # the Foundry sheet: every Foundry resource and project, as charged
+            if target:
+                payer, how = target, "Through the project's workloadid tag"
+            elif not workload:
+                payer, how = "(unattributed)", "The resource has no workloadid tag"
+            elif (
+                workload != PLATFORM_SHARED
+            ):  # a use case's own Foundry: its own tag decides
+                payer, how = workload, "Directly: the resource's own workloadid tag"
+            elif project:
+                payer = "(awaiting mapping)"
+                how = (
+                    "The project has no use case's workloadid"
+                    if projects is not None
+                    else "The projects' tags couldn't be read this month"
+                )
+            else:
+                payer, how = (
+                    "(platform)",
+                    "No project (Marketplace or other partner models): the platform's shared cost",
+                )
+            foundry_detail[
+                (
+                    (row.resource_name or row.resource_id or "(unnamed)").split("@", 1)[
+                        0
+                    ],
+                    project,
+                    payer,
+                    rules.foundry_agents.get(agent, agent) if agent else "",
+                    how,
+                )
+            ] += c
+        if target:
+            entry["direct"][(target, "project")] += c
+            entry["on"].add("By service")
             foundry_direct[_base_name(row.resource_name)][target] += c
             direct[target] += c
             from_project[target] += c
@@ -656,13 +884,15 @@ def build_report(
             ] += c
             by_environment[(target, environment)] += c
             continue
-        if project:
+        if project and workload in ("", PLATFORM_SHARED):
             unknown_projects[project] += (
-                c  # no use case's workloadid on the project: called out
+                c  # its cost waits for the project's workloadid: called out
             )
 
         if not workload:
             unattributed += c
+            entry["unattributed"] += c
+            entry["on"].add("Tag findings")
             by_costcenter[costcenter] += c
             by_environment[(NO_WORKLOAD, environment)] += c
             continue
@@ -676,6 +906,7 @@ def build_report(
             model = tags.get("chargebackmodel", "").lower()
             if model == SHARED_CONSUMPTION:
                 shared_pool += c
+                entry["on"].add("Shared chargeback")
                 key = (
                     row.resource_name or row.resource_id or "(unnamed)",
                     row.resource_group,
@@ -699,6 +930,8 @@ def build_report(
                         )
                     ] += c
                 baseline += c
+                entry["baseline"] += c
+                entry["on"].add("Shared platform")
                 model = model or "(none)"
             shared_by_service[(service, model)] += c
             service_resources[(service, model)][
@@ -707,6 +940,8 @@ def build_report(
             continue
 
         direct[workload] += c
+        entry["direct"][(workload, "resource")] += c
+        entry["on"].add("By service")
         cost_centres[workload][costcenter] += c
         cc_resources[workload][costcenter].add(row.resource_name or row.resource_id)
         cc_resource_cost[workload][
@@ -900,6 +1135,46 @@ def build_report(
                 rtype=pool_types.get(key, ""),
             )
         )
+        base = key[0].split("@", 1)[0] if key in foundry_pool else key[0]
+        if r.get("parts"):
+            own = next(
+                (
+                    v
+                    for k, v in ledger.items()
+                    if k[0] == base and k[1] == (key[1] or "")
+                ),
+                None,
+            )
+            for part in r["parts"]:
+                entry = ledger[(base, key[1] or "", part["part"])]
+                for field in (
+                    "type",
+                    "service",
+                    "tag",
+                    "id",
+                    "subscription",
+                    "first",
+                    "last",
+                ):
+                    entry[field] = entry.get(field) or (own or {}).get(field, "")
+                entry["on"] |= {"Shared chargeback"} | (
+                    {"Foundry"} if key in foundry_pool else set()
+                )
+                i = len(parts) - 1
+                if part.get("charged"):
+                    entry["pool"][(i, "charged", part["workloadid"])] += part["charged"]
+                    entry.setdefault("agents", set()).add(part["agent"] or "")
+                entry["pool"][(i, "kept", "")] += part.get("kept", 0.0)
+                entry["pool"][(i, "awaiting", "")] += part.get("awaiting", 0.0)
+            ledger[
+                (base, key[1] or "", "")
+            ]  # the resource's own row, emptied by its parts
+        else:
+            entry, i = ledger[(base, key[1] or "", "")], len(parts) - 1
+            for w, a in r["alloc"].items():
+                entry["pool"][(i, "charged", w)] += a
+            entry["pool"][(i, "kept", "")] += r["kept"]
+            entry["pool"][(i, "awaiting", "")] += r["awaiting"]
     measured_cost = sum(shares.values())
     use_cases = sorted(shares, key=lambda w: -shares[w])
 
@@ -921,6 +1196,29 @@ def build_report(
     )
     direct_d = dict(zip(workloads, rest_split))
     baseline_d, unattributed_d = rest_split[-2], rest_split[-1]
+    shown_direct = _round_groups(
+        {
+            (k, w, via): v
+            for k, e in ledger.items()
+            for (w, via), v in e["direct"].items()
+        },
+        lambda key: key[1],
+        direct_d,
+    )
+    shown_baseline = _round_groups(
+        {k: e["baseline"] for k, e in ledger.items()}, lambda key: "", {"": baseline_d}
+    )
+    shown_unattributed = _round_groups(
+        {k: e["unattributed"] for k, e in ledger.items()},
+        lambda key: "",
+        {"": unattributed_d},
+    )
+    from_project_d = defaultdict(
+        float
+    )  # "of which Foundry project": the rows charged through a project
+    for (k, w, via), v in shown_direct.items():
+        if via == "project":
+            from_project_d[w] = _r(from_project_d[w] + v)
 
     statement = []
     for workload in workloads:
@@ -964,9 +1262,7 @@ def build_report(
                 "workloadid": workload,
                 "costcenter": cc,
                 "direct": direct_d[workload],
-                "fromFoundryProject": direct_d[workload]
-                if abs(project - direct.get(workload, 0.0)) < 0.005
-                else _r(project),
+                "fromFoundryProject": from_project_d.get(workload, 0.0),
                 "sharedShare": share_d[workload],
                 "sharePercent": _r(100.0 * share / shared_pool) if shared_pool else 0.0,
                 "total": _r(direct_d[workload] + share_d[workload]),
@@ -999,6 +1295,21 @@ def build_report(
     }
     kept_cells = _apportion([r["kept"] for r in parts], kept_d)
     waiting_cells = _apportion([r["awaiting"] for r in parts], awaiting_d)
+    anchors = {
+        **{
+            (i, "charged", w): cells[w][i] for w in use_cases for i in range(len(parts))
+        },
+        **{(i, "kept", ""): kept_cells[i] for i in range(len(parts))},
+        **{(i, "awaiting", ""): waiting_cells[i] for i in range(len(parts))},
+    }
+    shown_pool = _round_groups(
+        {(k, pk): v for k, e in ledger.items() for pk, v in e["pool"].items()},
+        lambda key: key[1],
+        anchors,
+    )
+    resource_rows = _ledger_rows(
+        ledger, shown_direct, shown_baseline, shown_unattributed, shown_pool
+    )
     shared_chargeback, awaiting_rows = [], []
     for i, r in enumerate(parts):
         amounts = sorted(
@@ -1352,6 +1663,8 @@ def build_report(
         "warnings": warnings,
         "tagFindings": _tag_messages(tag_findings, rules.tag_standard)
         + extra_tag_findings,
+        "resources": resource_rows,
+        "foundryResources": _foundry_rows(foundry_detail, resource_rows),
         "tagFindingTable": sorted(
             _tag_table(tag_findings, rules.tag_standard) + extra_table,
             key=lambda f: (-abs(f["cost"]), f["finding"], f["tag"], f["found"]),
@@ -1370,6 +1683,13 @@ def build_report(
         "awaitingMapping": {"total": awaiting_d, "resources": awaiting_rows},
         "tagStandardVersion": rules.tag_standard.get("version", ""),
     }
+
+
+def _name_project(name: str) -> str:
+    """The project in a Foundry project-level row's resource name (AIF-AZEU-AIP-ACC-DEV@PROJ-AZEU-AIP-ACC-CAE-DEV@AML ->
+    proj-azeu-aip-acc-cae-dev), for rows without Foundry's project tag; "" for the resource's own rows."""
+    parts = (name or "").split("@")
+    return parts[1].strip().lower() if len(parts) > 1 else ""
 
 
 def _base_name(name: str) -> str:
@@ -1442,6 +1762,16 @@ def _map_usage(
     return None, project
 
 
+def _part_label(key: str) -> str:
+    """A usage item as people read it: a source resource by its name, not its full resource ID."""
+    key = str(key or "")
+    return (
+        key.rstrip("/").rsplit("/", 1)[-1]
+        if key.lower().startswith("/subscriptions/")
+        else key
+    )
+
+
 def _result(**kw) -> dict:
     base = {
         "alloc": {},
@@ -1454,6 +1784,7 @@ def _result(**kw) -> dict:
         "awaiting_reason": "",
         "awaiting_items": [],
         "fix": "",
+        "parts": [],
     }
     base.update(kw)
     return base
@@ -1521,7 +1852,30 @@ def _allocate_foundry(cost: float, kinds: dict, projects_read: bool = True) -> d
         if projects_read
         else "the Foundry projects' tags couldn't be read this month"
     )
+    parts = (
+        [
+            {
+                "part": NO_PROJECT,
+                "workloadid": "",
+                "agent": "",
+                "kept": kinds["no-project"],
+            }
+        ]
+        if kinds.get("no-project")
+        else []
+    )
+    parts += [
+        {
+            "part": kind.split(":", 1)[1],
+            "workloadid": "",
+            "agent": "",
+            "awaiting": amount,
+        }
+        for kind, amount in kinds.items()
+        if kind.startswith("project:") and amount
+    ]
     return _result(
+        parts=parts,
         kept=kept,
         awaiting=awaiting,
         method=method,
@@ -1560,26 +1914,34 @@ def _allocate_measured(
     )  # agent storage of a project without a use case's workloadid
     by_design = platform = 0.0
     declared = bool(entry.get("projects"))
+    parts = []  # each usage item: (label, use case, agent, kind, usage)
     for key, value in units.items():
         if not value or value <= 0:
             continue
         target, project = _map_usage(key, entry, rules, known, owners, projects)
+        label = _part_label(key) + (f" (project {project})" if project else "")
         if target and target[0] == SHARED_TARGET:
             by_design += value
+            parts.append((label, "", "", "kept", value))
         elif target and target[0] == PLATFORM_TARGET:
             platform += value
+            parts.append((label, "", "", "kept", value))
         elif target:
             mapped[target] += value
+            parts.append((label, target[0], target[1], "charged", value))
         elif (
             declared
             and not project
             and _PROJECT_PREFIX.match((key or "").lower().rpartition("/")[2])
         ):
             orphaned[key] += value
+            parts.append((label, "", "", "awaiting", value))
         elif project:
             of_projects[f"{key} (project {project})"] += value
+            parts.append((label, "", "", "awaiting", value))
         else:
             unmatched[key] += value
+            parts.append((label, "", "", "awaiting", value))
     alloc, agents = defaultdict(float), defaultdict(float)
     for (workload, agent), value in mapped.items():
         amount = cost * value / total
@@ -1618,6 +1980,10 @@ def _allocate_measured(
         )
     items = sorted(waiting.items(), key=lambda kv: (-kv[1], str(kv[0])))
     return _result(
+        parts=[
+            {"part": label, "workloadid": w, "agent": a, kind: cost * v / total}
+            for label, w, a, kind, v in parts
+        ],
         alloc=dict(alloc),
         agents=dict(agents),
         kept=cost * (by_design + platform) / total,

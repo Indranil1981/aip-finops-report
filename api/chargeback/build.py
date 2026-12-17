@@ -113,8 +113,23 @@ def read_export(
     }
     read_files, rows_read, unreadable = [], 0, []
     file_cost = file_billed = 0.0
+    per_file, per_day = (
+        [],
+        defaultdict(float),
+    )  # the evidence: each file's rows and totals, the month's cost per day
+    per_sub = {}  # the month's rows by subscription: name, rows, cost, in the report
     for b in sorted(blobs, key=lambda x: x.name):
         read_files.append(posixpath.basename(b.name))
+        stats = {
+            "file": posixpath.basename(b.name),
+            "rows": 0,
+            "cost": 0.0,
+            "billed": 0.0,
+            "written": b.last_modified.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+            if getattr(b, "last_modified", None)
+            else "",
+        }
+        per_file.append(stats)
         for rec in read_records(b.name, store.read_bytes(b.name)):
             rows_read += 1
             cost, ok = _amount(rec.get(rules.cost_column))
@@ -123,15 +138,32 @@ def read_export(
                 unreadable.append(str(rec.get(rules.cost_column)))
             file_cost += cost
             file_billed += billed
+            stats["rows"] += 1
+            stats["cost"] += cost
+            stats["billed"] += billed
             row = to_row(rec, rules.cost_column)
             if row is None:
                 part = parts["noPeriod"]
             elif row.period != period:
                 part = parts["otherMonths"]
-            elif subscription_ids and row.subscription_id not in subscription_ids:
-                part = parts["otherSubscriptions"]
             else:
+                sub = per_sub.setdefault(
+                    row.subscription_id,
+                    {
+                        "name": "",
+                        "rows": 0,
+                        "cost": 0.0,
+                        "included": not subscription_ids
+                        or row.subscription_id in subscription_ids,
+                    },
+                )
+                sub["name"] = sub["name"] or row.subscription_name
+                sub["rows"] += 1
+                sub["cost"] += cost
+                part = None if sub["included"] else parts["otherSubscriptions"]
+            if part is None:
                 rows.append(row)
+                per_day[row.day or row.period] += cost
                 continue
             part[0] += 1
             part[1] += cost
@@ -148,6 +180,16 @@ def read_export(
         },
         "manifest": None,
         "complete": None,
+        # exact amounts: the workbook rounds them to cents that add up exactly to the totals it shows
+        "fileDetail": [{**s, "manifestRows": None} for s in per_file],
+        "subscriptions": [
+            {"id": k, **v}
+            for k, v in sorted(
+                per_sub.items(), key=lambda kv: (not kv[1]["included"], kv[0])
+            )
+        ],
+        "subscriptionFilter": list(subscription_ids),
+        "daily": [{"day": d, "cost": c} for d, c in sorted(per_day.items())],
     }
     manifest = _manifest(store, folder)
     if manifest is not None:
@@ -159,6 +201,25 @@ def read_export(
         if expected is None and manifest.get("blobs"):
             expected = sum(int(x.get("dataRowCount") or 0) for x in manifest["blobs"])
         missing = sorted(set(listed) - set(read_files))
+        listed_rows = {
+            posixpath.basename(str(x.get("blobName", "")).strip()): x.get(
+                "dataRowCount"
+            )
+            for x in manifest.get("blobs") or []
+        }
+        for s in check["fileDetail"]:
+            s["manifestRows"] = listed_rows.get(s["file"])
+        for name in missing:  # listed but not found: shown, with nothing read
+            check["fileDetail"].append(
+                {
+                    "file": name,
+                    "rows": 0,
+                    "cost": 0.0,
+                    "billed": 0.0,
+                    "written": "not found",
+                    "manifestRows": listed_rows.get(name),
+                }
+            )
         check["manifest"] = {
             "files": len(listed),
             "rows": expected,

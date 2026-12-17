@@ -30,6 +30,12 @@ class CostRow:
     charge_category: str
     tags: dict  # keys lower-cased; values stripped
     day: str = ""  # YYYY-MM-DD, from ChargePeriodStart (when the export gives it)
+    resource_type_name: str = (
+        ""  # the export's readable ResourceType ("Azure Cosmos DB account"), for people
+    )
+    subscription_name: str = (
+        ""  # the export's SubAccountName (the subscription's name), for people
+    )
 
 
 def parse_tags(raw) -> dict:
@@ -65,6 +71,32 @@ def _subscription(value) -> str:
     return m.group(0).lower() if m else ""
 
 
+def type_from_id(resource_id: str) -> str:
+    """The Azure Resource Manager type from a resource ID, lower case: .../providers/Microsoft.DocumentDB/databaseAccounts/x
+    -> microsoft.documentdb/databaseaccounts; nested: .../accounts/a/projects/p -> microsoft.cognitiveservices/accounts/projects.
+    "" when the ID has no provider part."""
+    rid = (resource_id or "").strip().strip("/")
+    i = rid.lower().rfind("/providers/")
+    if i < 0:
+        return ""
+    parts = rid[i + len("/providers/") :].split("/")
+    if len(parts) < 3:
+        return ""
+    return "/".join([parts[0]] + parts[1::2][: (len(parts) - 1) // 2]).lower()
+
+
+def resource_type(rec: dict) -> str:
+    """The resource's Azure Resource Manager type, as a code (microsoft.documentdb/databaseaccounts). FOCUS's ResourceType
+    is a display name ("Azure Cosmos DB account"), so Microsoft puts the code in x_ResourceType; without it, the type comes
+    from the resource ID, and only then from ResourceType."""
+    code = str(rec.get("x_ResourceType") or "").strip()
+    return (
+        code
+        or type_from_id(str(rec.get("ResourceId") or ""))
+        or str(rec.get("ResourceType") or "").strip()
+    ).lower()
+
+
 def to_row(rec: dict, cost_column: str) -> CostRow | None:
     start = str(rec.get("ChargePeriodStart") or "")
     if len(start) < 7:
@@ -77,11 +109,13 @@ def to_row(rec: dict, cost_column: str) -> CostRow | None:
         subscription_id=_subscription(rec.get("SubAccountId")),
         resource_id=str(rec.get("ResourceId") or ""),
         resource_name=str(rec.get("ResourceName") or ""),
-        resource_type=str(rec.get("ResourceType") or ""),
+        resource_type=resource_type(rec),
         service_name=str(rec.get("ServiceName") or ""),
         resource_group=str(rec.get("x_ResourceGroupName") or ""),
         charge_category=str(rec.get("ChargeCategory") or ""),
         tags=parse_tags(rec.get("Tags")),
+        resource_type_name=str(rec.get("ResourceType") or "").strip(),
+        subscription_name=str(rec.get("SubAccountName") or "").strip(),
     )
 
 

@@ -45,8 +45,33 @@ COLUMNS = [
     "ResourceType",
     "ServiceName",
     "x_ResourceGroupName",
+    "x_ResourceType",
     "Tags",
 ]
+
+# As in Microsoft's FOCUS export: ResourceType is a display name, and x_ResourceType the Azure Resource Manager type code.
+DISPLAY_NAMES = {
+    "microsoft.app/managedenvironments": "Container Apps Environment",
+    "microsoft.app/containerapps": "Container App",
+    "microsoft.operationalinsights/workspaces": "Log Analytics workspace",
+    "microsoft.apimanagement/service": "API Management service",
+    "microsoft.containerregistry/registries": "Container registry",
+    "microsoft.search/searchservices": "Search service",
+    "microsoft.storage/storageaccounts": "Storage account",
+    "microsoft.documentdb/databaseaccounts": "Azure Cosmos DB account",
+    "microsoft.keyvault/vaults": "Key vault",
+    "microsoft.cognitiveservices/accounts": "Foundry",
+    "microsoft.network/loadbalancers": "Load balancer",
+    "microsoft.network/privateendpoints": "Private endpoint",
+}
+
+
+def display_name(rtype: str) -> str:
+    """The FOCUS ResourceType display name for an Azure Resource Manager type code (never the code itself)."""
+    return DISPLAY_NAMES.get(
+        rtype.lower(), rtype.rsplit("/", 1)[-1].capitalize() + " resource"
+    )
+
 
 # The platform's shared services, as the naming and tagging standards define them:
 # (name pattern, resource type, service name, service tag, chargebackmodel). None: the deliberate gap.
@@ -290,9 +315,10 @@ def rows(month: str, days: int, second_use_case: bool = False):
                 "SubAccountName": "AIP DEV",
                 "ResourceId": rid,
                 "ResourceName": name,
-                "ResourceType": rtype,
+                "ResourceType": display_name(rtype),
                 "ServiceName": svc,
                 "x_ResourceGroupName": rg,
+                "x_ResourceType": rtype,
                 "Tags": json.dumps(tags),
             }
 
